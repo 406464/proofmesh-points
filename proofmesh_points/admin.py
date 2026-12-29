@@ -1,0 +1,143 @@
+"""Management projections and transactional policy updates."""
+
+import json
+from dataclasses import asdict
+from decimal import Decimal
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+from .experiments import experiment_summary, validate_experiments
+from .pools import adjust_pool, read_pool
+from .quotes import active_quote_exposure
+
+router = APIRouter(prefix="/admin/v1")
+PoolId = Literal["solve_pool", "compute_pool", "experiment_pool"]
+PolicyMode = Literal["legacy_v1", "boost_dynamic_v1", "hybrid_blend"]
+POOL_IDS = ("experiment_pool", "solve_pool", "compute_pool")
+
+
+class PoolAdjustment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pool_id: PoolId
+    delta: Decimal = Field(default=Decimal(0), max_digits=18, decimal_places=4)
+    refill_per_hour: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+
+
+class PolicyPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active_mode: PolicyMode | None = None
+    shadow_policies: list[PolicyMode] | None = None
+    cohorts: list[dict] | None = None
+    task_slices: list[dict] | None = None
+    pool_adjustments: list[PoolAdjustment] = Field(default_factory=list, max_length=3)
+
+
+async def ledger(conn, pool_id: str | None, limit: int, hours: int | None) -> list[dict]:
+    rows = await conn.fetch(
+        """SELECT p.*, c.member_login, c.target_key FROM pm_points.pool_ledger p
+           LEFT JOIN pm_points.credit_ledger c ON p.ref_claim_id=c.ledger_id
+           WHERE ($1::text IS NULL OR p.pool_id=$1)
+             AND ($3::integer IS NULL OR p.created_at >= clock_timestamp() - make_interval(hours => $3))
+           ORDER BY p.created_at DESC,p.entry_id DESC LIMIT $2""",
+        pool_id, limit, hours,
+    )
+    return [dict(row) for row in rows]
+
+
+@router.get("/pools")
+async def get_pools(request: Request):
+    async with request.app.state.pool.acquire() as conn:
+        exposure = await active_quote_exposure(conn)
+        pools = []
+        for pool_id in ("solve_pool", "compute_pool", "experiment_pool"):
+            pool = await read_pool(conn, pool_id)
+            pools.append({
+                **asdict(pool), "thermostat_coeff": pool.thermostat_coeff,
+                "reserve_balance": pool.reserve_balance,
+                "active_quote_exposure": exposure if pool_id == "solve_pool" else Decimal(0),
+            })
+        return {"pools": pools, "active_quote_exposure": exposure,
+                "recent_ledger": await ledger(conn, None, 30, None)}
+
+
+@router.get("/pools/{pool_id}/ledger")
+async def pool_ledger(request: Request, pool_id: PoolId, limit: int = Query(100, ge=1, le=250),
+                      hours: int | None = Query(None, ge=1, le=720)):
+    async with request.app.state.pool.acquire() as conn:
+        entries = await ledger(conn, pool_id, limit, hours)
+        history = []
+        if hours:
+            bucket_minutes = 15 if hours <= 24 else 120 if hours <= 168 else 360
+            rows = await conn.fetch(
+                """WITH timeline AS (
+                       SELECT *, date_bin(make_interval(mins => $2), created_at, TIMESTAMPTZ '2000-01-01') AS bucket
+                       FROM pm_points.pool_ledger
+                       WHERE pool_id=$1 AND created_at >= clock_timestamp() - make_interval(hours => $3)
+                   )
+                   SELECT DISTINCT ON (bucket) created_at, balance_after
+                   FROM timeline ORDER BY bucket, created_at DESC, entry_id DESC""",
+                pool_id, bucket_minutes, hours,
+            )
+            history = [dict(row) for row in rows]
+        return {"pool_id": pool_id, "entries": entries, "history": history}
+
+
+async def experiments(conn):
+    row = await conn.fetchrow(
+        """SELECT active_mode, policy_epoch, shadow_policies::text, cohorts::text, task_slices::text
+           FROM pm_points.policy_settings WHERE singleton"""
+    )
+    return {
+        "active_mode": row["active_mode"], "policy_epoch": row["policy_epoch"],
+        **{key: json.loads(row[key]) for key in ("shadow_policies", "cohorts", "task_slices")},
+        **await experiment_summary(conn),
+    }
+
+
+@router.get("/experiments")
+async def get_experiments(request: Request):
+    async with request.app.state.pool.acquire() as conn:
+        return await experiments(conn)
+
+
+@router.post("/policy")
+async def update_policy(request: Request, patch: PolicyPatch):
+    adjustments = {change.pool_id: change for change in patch.pool_adjustments}
+    if len(adjustments) != len(patch.pool_adjustments):
+        raise HTTPException(status_code=422, detail="Duplicate pool adjustment")
+    try:
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT 1 FROM pm_points.policy_settings WHERE singleton FOR UPDATE")
+            row = await conn.fetchrow(
+                """SELECT active_mode, policy_epoch, shadow_policies::text, cohorts::text, task_slices::text
+                   FROM pm_points.policy_settings WHERE singleton"""
+            )
+            active_mode = patch.active_mode or row["active_mode"]
+            fields = {}
+            changed = active_mode != row["active_mode"]
+            for key in ("shadow_policies", "cohorts", "task_slices"):
+                current = json.loads(row[key])
+                proposed = getattr(patch, key)
+                fields[key] = current if proposed is None else proposed
+                changed |= fields[key] != current
+            validate_experiments(**fields)
+            if changed:
+                await conn.execute(
+                    """UPDATE pm_points.policy_settings
+                       SET active_mode=$1,policy_epoch=$2,shadow_policies=$3::jsonb,
+                           cohorts=$4::jsonb,task_slices=$5::jsonb,updated_at=clock_timestamp()
+                       WHERE singleton""",
+                    active_mode, f"epoch_{uuid4().hex}", json.dumps(fields["shadow_policies"]),
+                    json.dumps(fields["cohorts"]), json.dumps(fields["task_slices"]),
+                )
+            for pool_id in POOL_IDS:
+                if change := adjustments.get(pool_id):
+                    await adjust_pool(conn, pool_id, delta=change.delta, refill_per_hour=change.refill_per_hour)
+            return await experiments(conn)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error

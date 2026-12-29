@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proofmesh-points"
+version = "0.1.0"
+description = "Private ProofMesh points and incentives service"
+requires-python = ">=3.11"
+dependencies = [
+    "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
+    "numpy>=1.26,<3",
+    "uvicorn[standard]>=0.30,<1",
+]
+
+[project.optional-dependencies]
+test = ["httpx>=0.27,<1", "pytest>=8,<10", "pytest-asyncio>=0.24,<2"]
+lightgbm = ["lightgbm>=4,<5"]
+
+[project.scripts]
+pm-points = "proofmesh_points.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["proofmesh_points*"]
+
+[tool.setuptools.data-files]
+"share/proofmesh-points/sql" = ["sql/*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+asyncio_default_fixture_loop_scope = "function"
