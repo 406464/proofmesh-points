@@ -26,6 +26,9 @@ CREATE TABLE pm_points.split_invalidations (
 );
 CREATE INDEX split_invalidations_user ON pm_points.split_invalidations (user_id);
 CREATE INDEX split_invalidations_login ON pm_points.split_invalidations (member_login);
+-- Rejected claims also carry request_payload, including invalid or oversized
+-- IDs. Bound index entries regardless of the shape of those receipts. Both
+-- lookups compare the full task ID and check any node/version in the query.
 CREATE INDEX decision_proof_identity ON pm_points.claim_decisions
-    ((request_payload #>> '{evidence,task_id}'), (request_payload #>> '{evidence,node_id}'))
+    USING hash ((request_payload #>> '{evidence,task_id}'))
     WHERE request_payload->>'claim_type' IN ('PROOF_SOLVED','DECOMP_ACCEPTED');

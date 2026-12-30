@@ -363,3 +363,30 @@ async def test_broken_telemetry_sinks_preserve_shortfall_and_committed_award(api
     # The same writer recovers when the sinks do.
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert any(row["event"] == "points.claim.adjudicated" and row["granted"] for row in events)
+
+
+async def test_migrate_006_with_rejected_claims(dsn, tmp_path, monkeypatch):
+    # Rejected receipts are recorded for idempotency even when a supplied
+    # identifier is not a scalar. They must never block schema installation.
+    async with scratch_database(dsn) as scratch, await db.connect(scratch) as pool:
+        for script in sorted(db._schema_path().glob("*.sql"))[:6]:
+            (tmp_path / script.name).write_bytes(script.read_bytes())
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "_schema_path", lambda: tmp_path)
+            await db.migrate(pool)
+        legacy = decomposition("legacy", node_id=list(range(2500)))
+        await pool.execute("""
+            INSERT INTO pm_points.claim_decisions(idempotency_key,request_payload,response)
+            VALUES ('legacy',$1::jsonb,'{"granted":false}')
+        """, json.dumps(legacy))
+        await db.migrate(pool)
+        assert await pool.fetchval("SELECT max(version) FROM pm_points.schema_migrations") >= 7
+        assert await pool.fetchval("""
+            SELECT request_payload=$1::jsonb FROM pm_points.claim_decisions WHERE idempotency_key='legacy'
+        """, json.dumps(legacy))
+        async with service(scratch) as (_, client):
+            body = decomposition("invalid", task_id=list(range(2500)))
+            reply = await post(client, "/v1/claims", body)
+            assert reply["decision_code"] == "REJECTED_INVALID_RECEIPT"
+            assert await post(client, "/v1/claims", body) == reply
+            assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")

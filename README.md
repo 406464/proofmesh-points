@@ -30,7 +30,12 @@ Set `PROOFMESH_POINTS_SERVICE_URL` and `PROOFMESH_POINTS_SERVICE_TOKEN` in the H
 ### Split settlements and rollout
 
 Before enabling this with the Host, drain its old outbox and deploy the matching
-Host change. Require a fresh successful FULL receipt for the current tree.
+Host change. Stop issuing old decomposition quotes and check outstanding
+locks before accepting new FULL receipts. Pre-upgrade legacy decomposition
+quotes can lock a zero price for three hours. A merge finalized during that
+window still matches the old quote, even if delivered after it expires.
+Reconcile such receipts before switching. Require a fresh successful FULL
+receipt for the current tree.
 An HTTP success, an accepted proposal, a verified descendant, or a preflight
 status alone does not constitute that evidence. A trusted Lean FULL receipt
 can be written during preflight. It does not certify external publication.
