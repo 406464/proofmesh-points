@@ -20,14 +20,15 @@ class Branch:
 
 
 def path_for(claim: Claim) -> list[Branch]:
-    """A pathless proof is a single unsplit task, never an extra funded leaf."""
+    """Require the authoritative path even when a proof directly solves the root."""
     evidence = claim.evidence
     split = claim.claim_type == "DECOMP_ACCEPTED"
     version = evidence.get("node_version")
     if split and (type(version) is not int or not 0 <= version < 2**31):
         raise ValueError("Missing split version")
-    if "subtree_path" not in evidence and not split:
-        return [Branch(evidence["node_id"], 0, 0)]
+    frozen = evidence.get("root_budget_difficulty")
+    if "root_budget_difficulty" in evidence and (not isinstance(frozen, str) or frozen not in DIFFICULTIES):
+        raise ValueError("Invalid frozen difficulty")
     path = evidence.get("subtree_path")
     if not isinstance(path, list) or not 1 <= len(path) <= 512:
         raise ValueError("Missing or invalid path")
@@ -43,6 +44,8 @@ def path_for(claim: Claim) -> list[Branch]:
             raise ValueError("Invalid branch")
         seen.add(node)
         cap = 100 * DIFFICULTIES[difficulty]
+        if not result and frozen is not None:
+            cap = min(cap, 100 * DIFFICULTIES[frozen])
         if result:
             parent = result[-1]
             if not parent.children:
@@ -80,7 +83,7 @@ class Budget:
         """Debit every ancestor in the same transaction as pool and member."""
         nodes = [b.node for b in self.path]
         caps = [b.cap * CENT for b in self.path]
-        if len(nodes) == 1 and not self.path[0].children:
+        if not self.limit.is_finite():
             # A direct, unsplit proof keeps the original 3h quote. Its receipt
             # spends the entire root and blocks later claims under other IDs.
             caps[0] = awarded
@@ -93,6 +96,14 @@ class Budget:
                 spent=b.spent+excluded.spent,
                 descendant_spent=b.descendant_spent+excluded.descendant_spent
         """, self.task, nodes, [None, *nodes[:-1]], caps, awarded, nodes[-1])
+
+
+async def confirmed_penalty(conn, user_id: str) -> int:
+    """Ordinary replans cancel a version without impairing future dividends."""
+    return await conn.fetchval("""
+        SELECT count(*) FROM pm_points.split_invalidations
+        WHERE user_id=$1 AND reason='TAUTOLOGICAL_SPLIT'
+    """, user_id)
 
 
 async def remaining(conn, claim: Claim, path: list[Branch]) -> Budget | str:
@@ -108,9 +119,7 @@ async def remaining(conn, claim: Claim, path: list[Branch]) -> Budget | str:
             WHERE task_id=$1 AND node_id=$2 AND node_version=$3
         """, task, final.node, evidence["node_version"]):
             return "REJECTED_INVALIDATED_SPLIT"
-        penalty = await conn.fetchval(
-            "SELECT count(*) FROM pm_points.split_invalidations WHERE user_id=$1", claim.user_id,
-        )
+        penalty = await confirmed_penalty(conn, claim.user_id)
     rows = await conn.fetch("""
         SELECT node_id, parent_node_id, subtree_cap, spent, descendant_spent
         FROM pm_points.subtree_budgets
@@ -126,10 +135,30 @@ async def remaining(conn, claim: Claim, path: list[Branch]) -> Budget | str:
         # A pre-migration task has no reliable branch breakdown. Its old
         # grants are replayable, but adding a fresh budget could pay twice.
         return "REJECTED_UNMIGRATED_SUBTREE"
+    # A replan can overtake the old proof in the outbox. Prefer the
+    # original root budget from the Host and honor any smaller prior freeze.
+    frozen = evidence.get("root_budget_difficulty")
+    history = await conn.fetchrow("""
+        SELECT count(*) AS notices,
+               min(CASE root_budget_difficulty WHEN 'chore' THEN 2
+                    WHEN 'normal' THEN 6 WHEN 'hard' THEN 14 END) AS ceiling
+        FROM pm_points.split_invalidations WHERE task_id=$1
+    """, task)
+    if history["ceiling"] is not None:
+        root = path[0]
+        path = [Branch(root.node, root.children, min(root.cap, history["ceiling"] * 100)), *path[1:]]
+    elif not rows and frozen is None and history["notices"]:
+        return "REJECTED_SUBTREE_MISMATCH"
     if not split and len(path) == 1:
-        if rows:
+        if not rows and frozen is None and not history["notices"]:
+            return Budget(task, path, Decimal("Infinity"))
+        # A replan can replace the previous split by a verified direct proof.
+        # Only an explicit, versioned path identifies this same, funded root.
+        # Preserve the original cap and gross spending in the normal path below.
+        version = evidence.get("node_version")
+        if ("subtree_path" not in evidence or type(version) is not int
+                or not 0 <= version < 2**31):
             return "REJECTED_SUBTREE_MISMATCH"
-        return Budget(task, path, Decimal("Infinity"))
 
     # Even a forged width or repeated replan cannot spend past the first
     # branch cap. Keep dividends available when leaves arrive first.
@@ -163,6 +192,8 @@ async def remaining(conn, claim: Claim, path: list[Branch]) -> Budget | str:
         same = evidence.get("self_decomposed") is True
         limit = final.dividend // (4 if same else 1)
     limit = min(limit, available)
-    if limit * bps < 10_000 * (1 + penalty):
+    if limit <= 0:
         return "REJECTED_SUBTREE_CAP"
+    if limit * bps < 10_000 * (1 + penalty):
+        return "REJECTED_ZERO_AWARD"
     return Budget(task, effective, limit * CENT, penalty, bps)

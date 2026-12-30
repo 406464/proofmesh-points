@@ -105,6 +105,7 @@ async def host_quota_snapshot(
                 SELECT DISTINCT ON (user_id) user_id, member_login,
                        count(*) OVER (PARTITION BY user_id) AS strikes
                 FROM pm_points.split_invalidations
+                WHERE reason='TAUTOLOGICAL_SPLIT'
                 ORDER BY user_id, created_at DESC, idempotency_key
             ), identities AS (
                 SELECT coalesce(b.member_login,p.member_login) AS member_login,

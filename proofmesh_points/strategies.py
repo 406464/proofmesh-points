@@ -92,6 +92,37 @@ def descendant_cents(cap: int, child_count: int) -> int:
 
 
 def legacy_contributions(nodes: Sequence[Feature]) -> dict[str, float]:
+    """Return host-equivalent member totals for a task's node history."""
+    by_id = {node["node_id"]: node for node in nodes}
+    children: dict[object, list[str]] = {}
+    for node in nodes:
+        if node.get("status") != "PRUNED":
+            children.setdefault(node.get("parent_node_id"), []).append(str(node.get("statement", "")))
+    repeated = {key for key, statements in children.items() if repeated_template(statements)}
+    totals: dict[str, float] = {}
+    for leaf in nodes:
+        solver = _host_member(leaf.get("contributor"))
+        if leaf.get("status") != "VERIFIED" or not solver:
+            continue
+        base = DIFFICULTIES[leaf["difficulty"]]
+        totals[solver] = totals.get(solver, 0.0) + base
+        parent_id = leaf.get("parent_node_id")
+        visited = set()
+        depth = 0
+        while parent_id in by_id and parent_id not in visited:
+            parent = by_id[parent_id]
+            if parent.get("status") == "PRUNED":
+                break
+            visited.add(parent_id)
+            author = _host_member(parent.get("contributor"))
+            if parent.get("status") == "DECOMPOSED" and author and parent_id not in repeated:
+                totals[author] = totals.get(author, 0.0) + ancestor_score(base, depth, author == solver)
+            parent_id = parent.get("parent_node_id")
+            depth += 1
+    return totals
+
+
+def subtree_contributions(nodes: Sequence[Feature]) -> dict[str, float]:
     """Replay one current tree using integer cents and explicit merge evidence."""
     children: dict[object, list[Feature]] = {}
     seen = set()
@@ -179,11 +210,15 @@ def has_verified_leaf(feature: Feature) -> bool:
     return feature.get("verified_leaf") is True and bool(feature.get("source_leaf"))
 
 
-def _base_scores(features: Sequence[Feature]) -> np.ndarray:
+def _base_scores(features: Sequence[Feature], *, allow_early_acceptance: bool) -> np.ndarray:
     base = np.array([DIFFICULTIES.get(f.get("difficulty", "normal"), 6) for f in features], dtype=float)
     for index, feature in enumerate(features):
         if feature.get("claim_type") == "DECOMP_ACCEPTED" or feature.get("target_type") == "decomposition":
-            if feature.get("merged") is True or feature.get("estimate_only") is True:
+            if feature.get("subtree_enabled") is True:
+                eligible = feature.get("merged") is True or feature.get("estimate_only") is True
+            else:
+                eligible = allow_early_acceptance or has_verified_leaf(feature)
+            if eligible:
                 base[index] = _decomposition(feature, base[index])
             else:
                 base[index] = 0.0
@@ -191,7 +226,7 @@ def _base_scores(features: Sequence[Feature]) -> np.ndarray:
 
 
 def legacy_v1(features: Sequence[Feature], _theta: float) -> np.ndarray:
-    return _base_scores(features)
+    return _base_scores(features, allow_early_acceptance=False)
 
 
 @lru_cache(maxsize=4)
@@ -233,7 +268,7 @@ def boost_dynamic_v1(features: Sequence[Feature], theta: float) -> np.ndarray:
         ]
         for f in features
     ])
-    bases = _base_scores(features)
+    bases = _base_scores(features, allow_early_acceptance=True)
     return np.clip(bases * _boost_multiplier(matrix)
                    * min(max(numeric(theta, 1), 0.4), 1.5), 0, SCORE_LIMIT)
 

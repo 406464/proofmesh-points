@@ -45,3 +45,10 @@ async def migrate(pool: asyncpg.Pool) -> None:
                 await conn.execute(
                     "INSERT INTO pm_points.schema_migrations(version) VALUES ($1)", number
                 )
+
+
+async def subtree_enabled(conn) -> bool:
+    """No hot switch. All workers read the same flag after a coordinated restart."""
+    return await conn.fetchval(
+        "SELECT subtree_enabled FROM pm_points.policy_settings WHERE singleton"
+    ) is True

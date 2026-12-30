@@ -114,8 +114,8 @@ def decomposition(key, **evidence):
 
 
 @pytest.mark.parametrize("quote_kind", ["unquoted", "fresh", "post", "preexisting"])
-async def test_legacy_decomposition_pays_only_for_merged_subtree(api, quote_kind):
-    client, pool = api
+async def test_legacy_decomposition_pays_only_for_merged_subtree(subtree_api, quote_kind):
+    client, pool = subtree_api
     await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
     if quote_kind == "fresh":
         response = await client.get("/v1/quotes", params={"user_id": "alice", "target_keys": "decomp:t:n"})
@@ -165,8 +165,8 @@ async def test_legacy_decomposition_pays_only_for_merged_subtree(api, quote_kind
 
 
 @pytest.mark.parametrize("locked", [False, True])
-async def test_boost_decomposition_waits_even_with_a_locked_quote(api, locked):
-    client, pool = api
+async def test_boost_decomposition_waits_even_with_a_locked_quote(subtree_api, locked):
+    client, pool = subtree_api
     await post(client, "/admin/v1/policy", {"active_mode": "boost_dynamic_v1"})
     if locked:
         result = await post(client, "/v1/quotes", {
@@ -390,3 +390,69 @@ async def test_migrate_006_with_rejected_claims(dsn, tmp_path, monkeypatch):
             assert reply["decision_code"] == "REJECTED_INVALID_RECEIPT"
             assert await post(client, "/v1/claims", body) == reply
             assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+
+
+@pytest.mark.parametrize("early_007", [True, False])
+@pytest.mark.parametrize("full_response", [True, False])
+async def test_migrate_007_index_preserves_claims(dsn, tmp_path, monkeypatch, early_007, full_response, capsys):
+    async with scratch_database(dsn) as scratch, await db.connect(scratch) as pool:
+        for script in sorted(db._schema_path().glob("*.sql"))[:7]:
+            (tmp_path / script.name).write_bytes(script.read_bytes())
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "_schema_path", lambda: tmp_path)
+            await db.migrate(pool)
+            # A service running at 007 has no 009 policy column. Seed its
+            # immutable decision and credit before upgrading the schema.
+            from proofmesh_points.claims import Claim
+            paid = {"granted": True, "ledger_event_id": "old", "awarded_score": 6}
+            if full_response:
+                paid.update(idempotency_key="host:saved", user_id="github:1",
+                            decision_code="GRANTED_REALTIME", matched_quote_id=None,
+                            user_total_score_after=6, encouragement="saved")
+            await pool.execute("""
+                INSERT INTO pm_points.claim_decisions (idempotency_key,request_payload,response)
+                VALUES ('host:saved',$1::jsonb,$2::jsonb)
+            """, Claim(**proof("saved")).model_dump_json(), json.dumps(paid))
+            await pool.execute("""
+                INSERT INTO pm_points.credit_ledger
+                    (ledger_id,idempotency_key,user_id,member_login,pool_id,claim_type,
+                     target_key,awarded_score,legacy_equiv_score,policy_id)
+                VALUES ('old','host:saved','github:1','alice','solve_pool','PROOF_SOLVED',
+                        'node:task-saved:saved',6,6,'legacy_v1')
+            """)
+        if early_007:
+            await pool.execute("""
+                DROP INDEX pm_points.decision_proof_identity;
+                CREATE INDEX decision_proof_identity ON pm_points.claim_decisions
+                    ((request_payload #>> '{evidence,task_id}'), (request_payload #>> '{evidence,node_id}'))
+                    WHERE request_payload->>'claim_type' IN ('PROOF_SOLVED','DECOMP_ACCEPTED')
+            """)
+        index = """
+            SELECT c.oid, am.amname FROM pg_class c JOIN pg_am am ON am.oid=c.relam
+            WHERE c.oid='pm_points.decision_proof_identity'::regclass
+        """
+        before = await pool.fetchrow(index)
+        await asyncio.gather(db.migrate(pool), db.migrate(pool))
+        after = await pool.fetchrow(index)
+        assert after["amname"] == "hash"
+        assert (after["oid"] != before["oid"]) == early_007
+        assert await pool.fetchval("SELECT count(*) FROM pm_points.schema_migrations WHERE version=8") == 1
+        async with service(scratch) as (_, client):
+            assert await post(client, "/v1/claims", proof("saved")) == paid
+            assert await post(client, "/v1/claims", proof("saved")) == paid
+            assert flush()
+            events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+            awards = [row for row in events if row["event"] == "points.claim.adjudicated"]
+            if full_response:
+                assert len(awards) == 2
+                assert awards[0]["event_id"] == awards[1]["event_id"]
+                assert awards[0]["ts"] == awards[1]["ts"]
+                assert all(row["decision_code"] == "GRANTED_REALTIME" and row["awarded_score"] == 6
+                           for row in awards)
+            else:
+                assert not awards
+            bad = decomposition("bad", node_id=list(range(2500)))
+            denied = await post(client, "/v1/claims", bad)
+            assert denied["decision_code"] == "REJECTED_INVALID_RECEIPT"
+            assert await post(client, "/v1/claims", bad) == denied
+        assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 1

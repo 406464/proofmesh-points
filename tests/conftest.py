@@ -26,3 +26,11 @@ def dsn():
 async def api(dsn):
     async with scratch_database(dsn) as scratch, service(scratch) as (app, client):
         yield client, app.state.pool
+
+
+@pytest.fixture
+async def subtree_api(api):
+    _, pool = api
+    assert await pool.fetchval("SELECT subtree_enabled FROM pm_points.policy_settings") is False
+    await pool.execute("UPDATE pm_points.policy_settings SET subtree_enabled=true")
+    return api

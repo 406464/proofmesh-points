@@ -345,6 +345,8 @@ async def test_reserve_only_rounded_payable_standby(settlement):
 @pytest.mark.parametrize("decomposition", [False, True])
 async def test_colon_pairs_have_independent_quotes_and_credits(settlement, decomposition):
     client, conn = settlement
+    if decomposition:
+        await conn.execute("UPDATE pm_points.policy_settings SET subtree_enabled=true")
     prefix = "decomp" if decomposition else "node"
     user = uuid4().hex
     pairs = [("a:b", "c"), ("a", "b:c")]

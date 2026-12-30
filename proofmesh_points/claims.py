@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
 from time import perf_counter
 from typing import Annotated, Any, Literal
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import (
@@ -100,8 +100,16 @@ async def submit_claim(
         emit("points.claim.failed", pool_id=exc.pool_id, granted=False,
              decision_code="RETRYABLE_POOL_SHORTFALL", latency_ms=(perf_counter() - started) * 1000)
         raise
+    event_key = response.get("ledger_event_id")
+    if (isinstance(claim, SplitInvalidated) and not event_key
+            and response.get("decision_code") in ("SPLIT_INVALIDATED", "SPLIT_ALREADY_INVALIDATED")
+            and "granted" in response and response.get("awarded_score") == 0):
+        # A committed notice can have no debit to reverse. Give telemetry a
+        # stable, opaque identity without creating a ledger row or changing the reply.
+        event_key = str(uuid5(NAMESPACE_URL, f"proofmesh:split-notice:{claim.idempotency_key}"))
+        pool_id = "solve_pool"
     if pool_id:
-        emit("points.claim.adjudicated", ledger_id=response["ledger_event_id"], occurred_at=created_at,
+        emit("points.claim.adjudicated", ledger_id=event_key, occurred_at=created_at,
              pool_id=pool_id, granted=response["granted"], decision_code=response["decision_code"],
              awarded_score=response["awarded_score"], latency_ms=(perf_counter() - started) * 1000)
     if circuit_open:

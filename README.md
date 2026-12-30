@@ -29,8 +29,21 @@ Set `PROOFMESH_POINTS_SERVICE_URL` and `PROOFMESH_POINTS_SERVICE_TOKEN` in the H
 
 ### Split settlements and rollout
 
-Before enabling this with the Host, drain its old outbox and deploy the matching
-Host change. Stop issuing old decomposition quotes and check outstanding
+Migration 009 leaves `pm_points.policy_settings.subtree_enabled` false.
+The default keeps legacy per-leaf settlement and quote matching. The service
+returns HTTP 503 for eligible new-format tree receipts or invalidations while disabled.
+A replay of a settled decision still returns the stored response. Only use
+the following opt-in on a fresh isolated ledger and matching Host test schema,
+with both producers and consumers stopped. Never toggle a live deployment.
+
+```sql
+UPDATE pm_points.policy_settings SET subtree_enabled=true WHERE singleton;
+```
+
+Enable the Host's corresponding `points_subtree_policy.enabled` setting,
+verify one affected row on each side, then start the matching versions with
+empty in-process caches. For an upgrade, drain the old outbox before changing
+either component. Stop issuing old decomposition quotes and check outstanding
 locks before accepting new FULL receipts. Pre-upgrade legacy decomposition
 quotes can lock a zero price for three hours. A merge finalized during that
 window still matches the old quote, even if delivered after it expires.
@@ -43,46 +56,95 @@ A proof receipt contains a
 `subtree_path` from the owning root through the credited node, inclusive.
 Each item supplies the node ID, difficulty and count of live direct children
 at settlement. Include open siblings. Exclude pruned branches and DAG references.
+For a pure shared-child split the owning child count is zero. Do not send
+a dividend for it. A shared reference cannot mint another proof receipt.
 Only the trusted Host may construct the path or attest to a merge.
+At the first split, the Host freezes the root difficulty. Include this value
+as `evidence.root_budget_difficulty` on each subsequent proof or merge and
+as top-level `root_budget_difficulty` on invalidations. This preserves the
+ceiling when a replanned direct proof arrives before the older leaf event.
+Delivery order still matters for the distribution among contributors.
+Require serialized per-task delivery, including retries. An older proof
+must settle before a replanned direct proof can use the remainder.
 
 ```json
-{"claim_type":"DECOMP_ACCEPTED","idempotency_key":"merge-42","user_id":"alice","member_login":"alice","target_key":"decomp:t:r","difficulty":"normal","evidence":{"task_id":"t","node_id":"r","node_version":3,"verifier_verdict":"ACCEPTED","merged":true,"subtree_path":[{"node_id":"r","difficulty":"normal","child_count":2}],"self_decomposed":false,"reduction_bps":10000}}
+{"claim_type":"DECOMP_ACCEPTED","idempotency_key":"merge-42","user_id":"alice","member_login":"alice","target_key":"decomp:t:r","difficulty":"normal","evidence":{"task_id":"t","node_id":"r","node_version":3,"verifier_verdict":"ACCEPTED","merged":true,"root_budget_difficulty":"normal","subtree_path":[{"node_id":"r","difficulty":"normal","child_count":2}],"self_decomposed":false,"reduction_bps":10000}}
 ```
 
 A decomposition quote is an estimate conditional on a merge. Early and old
 per-leaf claims return `PENDING_SUBTREE_MERGE` without consuming quotes or
 crediting balances. Send a separate request key for the completed merge.
-Each split can receive one award. The subtree budget comes from the original
+Use a new v3 merge key distinct from any v2 acceptance, even if the old
+decision was pending. Keep the public target and the quote key unchanged.
+Only one generation of a split can have an outstanding award. A later
+FULL merge may pay a strictly higher version once every older dividend
+for that node has been reversed. The original credit and quote stay spent.
+Later credits use an internal `split-v<version>:` prefix on the ledger
+target. The service checks the original task and node in each receipt under
+the task and target locks. This exception never applies to proof credits.
+The subtree budget comes from the original
 difficulty (2, 6 or 14 points). Each fork reserves at most one fifth for the
-splitter. Divide the remaining four fifths among the direct children, bounded
+splitter per eligible merge, subject to gross spending across all versions.
+Divide the remaining four fifths among the direct children, bounded
 by each child's difficulty. Floor each operation to cents. A single successor
 inherits up to the full budget and generates no dividend. Repeated templates
 earn no dividend. Use the effective reduction in basis points (0 to 10000,
 default 10000), divide by four for a wholly self-solved subtree, and divide by
-one plus the number of confirmed invalidations. A deeply nested branch may have
+one plus the number of confirmed tautological splits. A deeply nested branch may have
 less than one cent left, in which case settlement grants zero. These ceilings apply to every
 live policy, locked quote and fallback. An unsplit proof keeps the original quote.
 
 The authenticated Host posts a confirmed invalidation to `/v1/claims`.
 
 ```json
-{"claim_type":"SPLIT_INVALIDATED","idempotency_key":"prune-42","user_id":"alice","member_login":"alice","task_id":"t","node_id":"r","node_version":3,"reason":"REPLAN"}
+{"claim_type":"SPLIT_INVALIDATED","idempotency_key":"prune-42","user_id":"alice","member_login":"alice","task_id":"t","node_id":"r","node_version":3,"reason":"REPLAN","root_budget_difficulty":"normal"}
 ```
 
+An ordinary `REPLAN` cancels a generation without adding a strike.
 Use `TAUTOLOGICAL_SPLIT` only after confirmation. Keep the original split
 version and author. The service records one invalidation per task, node and
 version. It reverses the matching split credits atomically, preserves proof
 credits, and prevents a delayed merge from paying that version. It reports
 `low_quality_split_penalty` in the response and the private Host quota
 snapshot. Reversals refund the funding pools without resetting branch spending.
+For a later confirmation send a separate reason-specific idempotency key
+with the same owner and version. This upgrades one replan, adds one strike
+and never repeats the refund. Later replans cannot downgrade a confirmation.
+Old retries return the original decision, including the original strike count.
+Before rollout reconcile any previously exported Host strike counters against
+confirmed incidents only. Historical replays do not correct external counters.
 
 Migration 007 preserves earlier balances and exact retries. A pre-upgrade
 payment history without branch budgets blocks fresh claims for that task
 (`REJECTED_UNMIGRATED_SUBTREE`). Reconcile those histories before enabling
 settlement on existing tasks. Old credits missing task, node or version need
-manual reconciliation. A pathless legacy proof can only settle one direct root
-for a fresh task. Do not mix old and new producers. On rollback, pause the
-outbox and preserve the database and pending events for reconciliation.
+manual reconciliation. Rebuild verified gross spending for the entire
+lineage, including reversed early boost awards and per-leaf shares. A
+missing branch budget or insufficient recorded gross spending still blocks
+a replacement dividend. Never initialize a paid task with a fresh budget.
+When the policy is enabled, proof receipts must
+include a path, even for a direct root. Do not mix old and new producers.
+On rollback, stop producers first. Drain and reconcile pending events while
+the matching consumer stays enabled, then stop the consumer and preserve both
+databases. Restoring only one side can leave pending invalidations unprocessed.
+
+When a split root is replanned as a direct proof, the Host supplies the
+same root ID, a node version and an explicit one-element path. The new
+award uses the remaining budget after gross payments to the old tree.
+Changing difficulty cannot replenish that budget.
+
+The three-hour lock applies to the base quote. For proof nodes, the
+`base_quote_subject_to_subtree_cap` hint explains that available subtree
+budgets can reduce the payout. A `GRANTED_LOCKED_QUOTE` decision identifies
+the pricing source. Display `awarded_score` for the actual payout.
+
+Migration 008 upgrades the two-column B-tree index from early 007 installations
+to the task hash index. It skips databases already using the hash index. The
+migration runner tracks versions only, so leave the recorded 007 row in place.
+Pause writers, back up the ledger and rehearse on a copy before upgrading.
+The index replacement takes a table lock and can exceed the default five-second
+command timeout on a large ledger. A timeout rolls back the migration. Verify
+versions 008 and 009, the hash index and the policy flag before resuming consumption.
 
 Run `python -m pytest -q tests/test_subtree_budgets.py tests/test_split_invalidations.py`
 with `POINTS_TEST_DATABASE_URL` pointing to a disposable PostgreSQL 16 instance
@@ -110,7 +172,11 @@ Each page reads balances and policy epoch together. Cache briefly, refresh on ep
 
 ### Settlement telemetry
 
-Deduplicate JSON lines by `event_id`. Award and reversal retries preserve the opaque ID and decision timestamp. Other observations have independent IDs. A retryable pool shortfall emits `points.claim.failed` with `granted=false`, `decision_code="RETRYABLE_POOL_SHORTFALL"` and the funding pool. The HTTP 503 leaves the request key available for retry.
+Deploy the matching Host and Vector decision-code allowlist together.
+The collector needs `REVERSED`, `PENDING_SUBTREE_MERGE`, `SPLIT_INVALIDATED`
+and `SPLIT_ALREADY_INVALIDATED`. The last two report non-monetary decisions
+with zero score, even when a first notice has `granted=true`.
+Deduplicate JSON lines by `event_id`. Award, reversal and split notice retries preserve the opaque ID and decision timestamp. Incomplete historical awards still replay their original HTTP response without synthesizing missing telemetry. Other observations have independent IDs. A retryable pool shortfall emits `points.claim.failed` with `granted=false`, `decision_code="RETRYABLE_POOL_SHORTFALL"` and the funding pool. The HTTP 503 leaves the request key available for retry.
 
 Telemetry is best effort. Each process sends events to a daemon writer through a 1,024-entry FIFO queue. If a sink stalls and the queue fills, new events are discarded and counted by `events.dropped_events()`. Shutdown waits up to one second for pending write attempts. Use the ledgers for authoritative settlement history.
 

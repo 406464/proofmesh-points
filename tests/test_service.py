@@ -102,7 +102,7 @@ async def test_policy_and_lineage_survive_restart():
             assert scores["actual"] == scores["legacy_v1"] == 14
             assert scores["boost_dynamic_v1"] > 14
 
-            async def split(source, *, depth=0, solver="other", repeated=False, merged=False):
+            async def split(source, *, depth=0, solver="other", repeated=False):
                 body = {
                     "claim_type": "DECOMP_ACCEPTED", "idempotency_key": uuid4().hex,
                     "user_id": member, "member_login": member, "target_key": target,
@@ -110,20 +110,16 @@ async def test_policy_and_lineage_survive_restart():
                         "task_id": task, "node_id": "root", "verifier_verdict": "ACCEPTED",
                         "verified_leaf": bool(source), "source_leaf": source,
                         "solver_login": solver, "ancestor_depth": depth,
-                        "merged": merged, "node_version": 1,
-                        "subtree_path": [{"node_id": "root", "difficulty": "normal", "child_count": 2}],
                         "sibling_statements": ["a 1", "a 2"] if repeated else ["a", "b"],
                     },
                 }
                 return (await client.post("/v1/claims", json=body, headers=auth)).raise_for_status().json()
 
             assert not (await split(None))["granted"]
-            assert (await split("a"))["awarded_score"] == 0
+            assert (await split("a"))["awarded_score"] == 1.2
             assert not (await split("a"))["granted"]
-            assert (await split("b", depth=1, solver=member))["awarded_score"] == 0
+            assert (await split("b", depth=1, solver=member))["awarded_score"] == .15
             assert not (await split("c", repeated=True))["granted"]
-            assert (await split(None, merged=True))["awarded_score"] == 1.2
-            assert not (await split(None, merged=True))["granted"]
         finally:
             restore = {key: before[key] for key in ("active_mode", "shadow_policies")}
             (await client.post("/admin/v1/policy", headers=auth, json=restore)).raise_for_status()
@@ -135,4 +131,4 @@ async def test_policy_and_lineage_survive_restart():
         reply = (await client.post("/v1/quotes", json=query)).raise_for_status().json()
         assert reply["quotes"][0] == {**original["quotes"][0], "cache_hit": True}
         quota = (await client.get(f"/v1/members/{member}/quota-snapshot")).raise_for_status().json()
-        assert quota["total_score"] == 1.2 and quota["extra_leases"] == 0
+        assert quota["total_score"] == 1.35 and quota["extra_leases"] == 0

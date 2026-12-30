@@ -4,6 +4,10 @@ import json
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from fastapi import HTTPException
+
+from ..db import subtree_enabled
+from ..strategies import has_verified_leaf
 from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..events import emit
 from ..experiments import Pricing, load_config, price_batch, record_evaluations
@@ -13,6 +17,21 @@ from .budgets import path_for, remaining
 from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew
 from .receipts import proof_target, read_compute
 from .storage import balance, database_now, lock_name
+
+
+async def prior_dividends(conn, task: str, node: str):
+    """Find all generations, including pre-budget per-leaf awards and old labels."""
+    return await conn.fetch("""
+        SELECT c.target_key, c.awarded_score, r.ledger_id AS reversal,
+               (d.request_payload #> '{evidence,node_version}')::text AS version
+        FROM pm_points.claim_decisions d
+        JOIN pm_points.credit_ledger c USING (idempotency_key)
+        LEFT JOIN pm_points.credit_ledger r ON r.reverses_ledger_id=c.ledger_id
+        WHERE d.request_payload->>'claim_type'='DECOMP_ACCEPTED'
+          AND c.claim_type='DECOMP_ACCEPTED'
+          AND d.request_payload #>> '{evidence,task_id}'=$1
+          AND d.request_payload #>> '{evidence,node_id}'=$2
+    """, task, node)
 
 
 async def adjudicate(
@@ -33,6 +52,7 @@ async def adjudicate(
     config = None
     target = None
     budget = None
+    path = None
     reserved_window = None
     if compute:
         result = await read_compute(conn, claim, max_retryable_future_skew_secs)
@@ -48,25 +68,47 @@ async def adjudicate(
         if claim.claim_type == "DECOMP_ACCEPTED" and target["same_template"]:
             response["decision_code"] = "REJECTED_INELIGIBLE_DECOMPOSITION"
             return response, pool_id, False
-        if claim.claim_type == "DECOMP_ACCEPTED":
-            # A verified child (including old source_leaf share receipts) is
-            # not a merge. A later FULL event needs its own immutable key.
-            if target["source_leaf"] or claim.evidence.get("merged") is not True:
-                response["decision_code"] = "PENDING_SUBTREE_MERGE"
-                return response, pool_id, False
-            target["merged"] = True
-        try:
-            path = path_for(claim)
-        except ValueError:
-            return response, pool_id, False
+        enabled = await subtree_enabled(conn)
         await lock_name(conn, "subtree", target["task_id"])
+        if enabled:
+            target["subtree_enabled"] = True
+            if claim.claim_type == "DECOMP_ACCEPTED":
+                # A verified child (including old source_leaf share receipts) is
+                # not a merge. A later FULL event needs its own immutable key.
+                if target["source_leaf"] or claim.evidence.get("merged") is not True:
+                    response["decision_code"] = "PENDING_SUBTREE_MERGE"
+                    return response, pool_id, False
+                target["merged"] = True
+            try:
+                path = path_for(claim)
+            except ValueError:
+                if "subtree_path" not in claim.evidence:
+                    response["decision_code"] = "REJECTED_SUBTREE_MISMATCH"
+                return response, pool_id, False
+        else:
+            # Never let a new receipt spend uncapped legacy funds or change a
+            # task back to per-leaf accounting after a rollback.
+            if (any(k in claim.evidence for k in ("subtree_path", "root_budget_difficulty", "merged"))
+                    or await conn.fetchval("""
+                        SELECT EXISTS(SELECT 1 FROM pm_points.subtree_budgets WHERE task_id=$1)
+                            OR EXISTS(SELECT 1 FROM pm_points.split_invalidations WHERE task_id=$1)
+                    """, target["task_id"])):
+                raise HTTPException(503, "Subtree settlement disabled")
+            if target["source_leaf"]:
+                # One share per verified descendant. Do not consume the separate
+                # fixed-price acceptance quote for the ancestor itself.
+                canonical = "share:" + json.dumps(
+                    [target["task_id"], target["node_id"], target["source_leaf"]],
+                    separators=(",", ":"), ensure_ascii=False,
+                )
 
     await lock_name(conn, "target", f"{claim.claim_type}:{canonical}")
     duplicate = await conn.fetchval(
         "SELECT EXISTS(SELECT 1 FROM pm_points.credit_ledger WHERE target_key=$1 AND claim_type=$2)",
         canonical, claim.claim_type,
     )
-    if not duplicate and canonical.startswith("node2:"):
+    versioned_split = claim.claim_type == "DECOMP_ACCEPTED" and path is not None
+    if not duplicate and canonical.startswith("node2:") and not versioned_split:
         # An old ledger label alone cannot identify the pair. Only the original
         # receipt can establish that this specific contribution was paid.
         task, node = target["task_id"], target["node_id"]
@@ -79,6 +121,29 @@ async def adjudicate(
                   AND d.request_payload #>> '{evidence,node_id}' = $4
             )
         """, f"node:{task}:{node}", claim.claim_type, task, node)
+    if versioned_split:
+        # Keep the node lock and quote identity stable across generations.
+        # Original ledger rows never change, even after a full reversal.
+        prior = await prior_dividends(conn, target["task_id"], target["node_id"])
+        if prior:
+            version = claim.evidence["node_version"]
+            if any(not row["version"] or not row["version"].isdecimal()
+                   or len(row["version"]) > 10 for row in prior):
+                response["decision_code"] = "REJECTED_UNMIGRATED_SUBTREE"
+                return response, pool_id, False
+            blocked = any(not row["reversal"] or int(row["version"]) >= version for row in prior)
+            if not blocked and (not duplicate or any(row["target_key"] == canonical for row in prior)):
+                gross = await conn.fetchval("""
+                    SELECT spent-descendant_spent FROM pm_points.subtree_budgets
+                    WHERE task_id=$1 AND node_id=$2
+                """, target["task_id"], target["node_id"])
+                if gross is None or gross < sum(row["awarded_score"] for row in prior):
+                    response["decision_code"] = "REJECTED_UNMIGRATED_SUBTREE"
+                    return response, pool_id, False
+                canonical = f"split-v{version}:{canonical}"
+                duplicate = False
+            else:
+                duplicate = True
     if duplicate:
         response["decision_code"] = "REJECTED_TARGET_ALREADY_SETTLED"
         return response, pool_id, False
@@ -86,7 +151,9 @@ async def adjudicate(
     theta = 1.0
     if not compute:
         quote_target = canonical
-        if claim.claim_type == "DECOMP_ACCEPTED":
+        if target["source_leaf"]:
+            quote_target = None
+        elif claim.claim_type == "DECOMP_ACCEPTED":
             try:
                 quote_target = proof_key(target["task_id"], target["node_id"], decomposition=True)
             except ValueError:
@@ -108,14 +175,15 @@ async def adjudicate(
         # Renewal and archival share the member lock with settlement, keeping the
         # selected quote immutable until the award and consumption commit.
         await lock_quote_user(conn, claim.user_id)
-        budget = await remaining(conn, claim, path)
-        if isinstance(budget, str):
-            response["decision_code"] = budget
-            return response, pool_id, False
-        if budget.limit.is_finite():
-            target["subtree_cap"] = budget.path[-1].cap / 100
-            target["low_quality_split_penalty"] = budget.penalty
-            response.update(subtree_cap=target["subtree_cap"], award_limit=float(budget.adjusted(budget.limit)))
+        if path is not None:
+            budget = await remaining(conn, claim, path)
+            if isinstance(budget, str):
+                response["decision_code"] = budget
+                return response, pool_id, False
+            if budget.limit.is_finite():
+                target["subtree_cap"] = budget.path[-1].cap / 100
+                target["low_quality_split_penalty"] = budget.penalty
+                response.update(subtree_cap=target["subtree_cap"], award_limit=float(budget.adjusted(budget.limit)))
         quote = await conn.fetchrow(
             """SELECT * FROM pm_points.score_quotes
                WHERE user_id=$1 AND target_key=$2 AND consumed_at IS NULL
@@ -148,7 +216,12 @@ async def adjudicate(
                                          member_login=claim.member_login,
                                          theta=theta, config=config)
 
-        pricing = budget.constrain(pricing)
+        if budget is not None:
+            pricing = budget.constrain(pricing)
+        elif (claim.claim_type == "DECOMP_ACCEPTED" and pricing.policy == "legacy_v1"
+              and not has_verified_leaf(claim.evidence)):
+            response["decision_code"] = "REJECTED_ZERO_AWARD"
+            return response, pool_id, False
 
     ledger_id = f"led_{uuid4().hex}"
     awarded = pricing.score.quantize(CENT)

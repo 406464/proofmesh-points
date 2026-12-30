@@ -52,6 +52,7 @@ class SplitInvalidated(BaseModel):
     user_id: Identifier
     member_login: Identifier
     reason: Literal["REPLAN", "TAUTOLOGICAL_SPLIT"]
+    root_budget_difficulty: Literal["chore", "normal", "hard"] | None = None
 
 
 class PoolShortfall(HTTPException):

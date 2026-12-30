@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+import multiprocessing
+from contextlib import redirect_stdout
+from io import StringIO
 from decimal import Decimal
 
-from scripts.verify_staging_invariants import post
+from proofmesh_points.events import flush
+from scripts.verify_staging_invariants import post, scratch_database, service
 
 
 CLAIMS = "/v1/claims"
@@ -30,8 +34,8 @@ def dividend(task="t"):
     }
 
 
-async def test_duplicate_notices_reverse_once_and_reduce_next_dividend(api):
-    client, pool = api
+async def test_duplicate_notices_reverse_once_and_reduce_next_dividend(subtree_api):
+    client, pool = subtree_api
     await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
     assert (await post(client, CLAIMS, dividend()))["awarded_score"] == 1.2
     mismatch = invalidate(user_id="other")
@@ -41,7 +45,11 @@ async def test_duplicate_notices_reverse_once_and_reduce_next_dividend(api):
     replies = await asyncio.gather(*(post(client, CLAIMS, n) for n in notices * 2))
     assert replies[:2] == replies[2:]
     assert sorted(r["awarded_score"] for r in replies[:2]) == [-1.2, 0]
-    assert all(r["low_quality_split_penalty"] == 1 and r["user_total_score_after"] == 0 for r in replies)
+    assert all(r["user_total_score_after"] == 0 for r in replies)
+    # A replan that won the refund race has no strike yet. A later one
+    # sees the previous confirmation and cannot undo it.
+    assert replies[0]["low_quality_split_penalty"] == (0 if replies[0]["granted"] else 1)
+    assert replies[1]["low_quality_split_penalty"] == 1
     assert await pool.fetchval("SELECT sum(awarded_score) FROM pm_points.credit_ledger") == 0
     assert await pool.fetchval("SELECT count(*) FROM pm_points.split_invalidations") == 1
     assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger WHERE claim_type='REVERSAL'") == 1
@@ -56,8 +64,49 @@ async def test_duplicate_notices_reverse_once_and_reduce_next_dividend(api):
                                "low_quality_split_penalty": 1}]
 
 
-async def test_invalidation_precedes_credit_without_fabricating_balance(api):
-    client, pool = api
+async def test_replan_only_refunds_then_confirmation_upgrades_once(subtree_api):
+    client, pool = subtree_api
+    await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
+    assert (await post(client, CLAIMS, dividend()))["awarded_score"] == 1.2
+    refund = await post(client, CLAIMS, invalidate())
+    assert refund["awarded_score"] == -1.2 and refund["low_quality_split_penalty"] == 0
+    view = (await client.get("/v1/quota-snapshot")).raise_for_status().json()
+    assert view["members"][0]["low_quality_split_penalty"] == 0
+    assert (await post(client, CLAIMS, dividend("before")))["awarded_score"] == 1.2
+
+    confirmed = invalidate("confirm", reason="TAUTOLOGICAL_SPLIT")
+    conflict = {**confirmed, "user_id": "other"}
+    assert (await client.post(CLAIMS, json=conflict)).status_code == 409
+    assert await pool.fetchval("SELECT reason FROM pm_points.split_invalidations") == "REPLAN"
+    upgraded = await post(client, CLAIMS, confirmed)
+    assert upgraded["granted"] and upgraded["decision_code"] == "SPLIT_INVALIDATED"
+    assert upgraded["awarded_score"] == 0 and upgraded["reversal_ledger_ids"] == []
+    assert upgraded["low_quality_split_penalty"] == 1
+    assert await post(client, CLAIMS, confirmed) == upgraded
+    assert await post(client, CLAIMS, invalidate()) == refund
+    for repeat in [invalidate("late"), {**confirmed, "idempotency_key": "confirm-again"}]:
+        response = await post(client, CLAIMS, repeat)
+        assert not response["granted"] and response["decision_code"] == "SPLIT_ALREADY_INVALIDATED"
+        assert response["awarded_score"] == 0 and response["low_quality_split_penalty"] == 1
+    assert await pool.fetchval("SELECT reason FROM pm_points.split_invalidations") == "TAUTOLOGICAL_SPLIT"
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger WHERE claim_type='REVERSAL'") == 1
+    assert (await post(client, CLAIMS, dividend("after")))["awarded_score"] == 0.6
+    view = (await client.get("/v1/quota-snapshot")).raise_for_status().json()
+    assert view["members"][0]["low_quality_split_penalty"] == 1
+
+
+async def test_reduction_rounding_is_not_budget_exhaustion(subtree_api):
+    client, pool = subtree_api
+    for bps in [0, 1]:
+        claim = dividend(f"reduced-{bps}")
+        claim["evidence"]["reduction_bps"] = bps
+        result = await post(client, CLAIMS, claim)
+        assert result["decision_code"] == "REJECTED_ZERO_AWARD" and result["awarded_score"] == 0
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.subtree_budgets")
+
+
+async def test_invalidation_precedes_credit_without_fabricating_balance(subtree_api):
+    client, pool = subtree_api
     notice = invalidate(reason="TAUTOLOGICAL_SPLIT")
     assert (await client.post(CLAIMS, json=notice, headers={"X-Points-Token": "no"})).status_code == 401
     for bad in [invalidate(reason="UNCONFIRMED"), invalidate(node_version=True), invalidate(amount=999)]:
@@ -73,11 +122,13 @@ async def test_invalidation_precedes_credit_without_fabricating_balance(api):
     public = (await client.get("/v1/members/alice/quota-snapshot")).json()
     assert "low_quality_split_penalty" not in public
     other = await post(client, CLAIMS, invalidate("v2", node_version=2))
-    assert other["low_quality_split_penalty"] == 2
+    assert other["low_quality_split_penalty"] == 1
+    confirmed = await post(client, CLAIMS, invalidate("v2-confirm", node_version=2, reason="TAUTOLOGICAL_SPLIT"))
+    assert confirmed["low_quality_split_penalty"] == 2
 
 
-async def test_invalidation_aborts_on_inconsistent_wallet_then_handles_manual_refund(api):
-    client, pool = api
+async def test_invalidation_aborts_on_inconsistent_wallet_then_handles_manual_refund(subtree_api):
+    client, pool = subtree_api
     award = await post(client, CLAIMS, dividend())
     assert award["granted"]
     await pool.execute("UPDATE pm_points.member_balances SET solve_score=0")
@@ -89,12 +140,12 @@ async def test_invalidation_aborts_on_inconsistent_wallet_then_handles_manual_re
               "original_ledger_id": award["ledger_event_id"]}
     await post(client, CLAIMS, manual)
     notice = await post(client, CLAIMS, invalidate())
-    assert notice["awarded_score"] == 0 and notice["low_quality_split_penalty"] == 1
+    assert notice["awarded_score"] == 0 and notice["low_quality_split_penalty"] == 0
     assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 2
 
 
-async def test_legacy_per_leaf_refunds_are_atomic_and_version_scoped(api):
-    client, pool = api
+async def test_legacy_per_leaf_refunds_are_atomic_and_version_scoped(subtree_api):
+    client, pool = subtree_api
     # Pre-upgrade receipts could pay multiple shares on one parent.
     await pool.execute("""
         INSERT INTO pm_points.member_balances
@@ -134,3 +185,83 @@ async def test_legacy_per_leaf_refunds_are_atomic_and_version_scoped(api):
         SELECT sum(delta) FROM pm_points.pool_ledger WHERE reason_kind='REVERSAL'
     """) == Decimal("2")
     assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger WHERE reverses_ledger_id='award-2'")
+
+
+def _consume(scratch, messages, barrier, results):
+    """Run one independently started service with its own pool and event writer."""
+    async def run():
+        async with service(scratch) as (_, client):
+            replies = []
+            for body in messages:
+                await asyncio.to_thread(barrier.wait, 30)
+                replies.append(await post(client, CLAIMS, body))
+            return replies
+
+    with redirect_stdout(StringIO()) as log:
+        replies = asyncio.run(run())
+        assert flush()
+    results.put((replies, log.getvalue()))
+
+
+async def test_two_process_split_refund_and_restart(dsn, capsys):
+    root = dividend()
+    leaf = {
+        "claim_type": "PROOF_SOLVED", "idempotency_key": "leaf", "target_key": "node:t:l",
+        "user_id": "bob", "member_login": "bob", "difficulty": "normal",
+        "evidence": {
+            "task_id": "t", "node_id": "l", "node_version": 1, "verifier_verdict": "VERIFIED",
+            "subtree_path": [*root["evidence"]["subtree_path"],
+                             {"node_id": "l", "difficulty": "normal", "child_count": 0}],
+        },
+    }
+    async with scratch_database(dsn) as scratch:
+        async with service(scratch) as (app, client):
+            await app.state.pool.execute("UPDATE pm_points.policy_settings SET subtree_enabled=true")
+            await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
+
+        # Duplicate the merge, then race a sibling credit against invalidation.
+        # Swap the last two requests so both operations are also replayed.
+        ctx = multiprocessing.get_context("spawn")
+        barrier, results = ctx.Barrier(2), ctx.Queue()
+        workers = [ctx.Process(target=_consume, args=(scratch, batch, barrier, results))
+                   for batch in ([root, leaf, invalidate()], [root, invalidate(), leaf])]
+        try:
+            for worker in workers:
+                worker.start()
+            runs = [await asyncio.to_thread(results.get, timeout=60) for _ in workers]
+        finally:
+            for worker in workers:
+                if worker.pid is not None:
+                    worker.join(5)
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join()
+            results.close()
+        assert all(worker.exitcode == 0 for worker in workers)
+
+        async with service(scratch) as (app, client):
+            replay = [await post(client, CLAIMS, body) for body in (root, leaf, invalidate())]
+            assert [r["awarded_score"] for r in replay] == [1.2, 2.4, -1.2]
+            for replies, _ in runs:
+                assert {r["idempotency_key"]: r for r in replies} == {r["idempotency_key"]: r for r in replay}
+            pool = app.state.pool
+            assert await pool.fetchval("SELECT count(*) FROM pm_points.split_invalidations") == 1
+            ledger = await pool.fetch("SELECT awarded_score FROM pm_points.credit_ledger")
+            total = sum(r["awarded_score"] for r in ledger)
+            assert len(ledger) == 3 and total == Decimal("2.40")
+            assert await pool.fetchval("SELECT sum(total_score) FROM pm_points.member_balances") == total
+            assert await pool.fetchval("""
+                SELECT sum(delta) FROM pm_points.pool_ledger
+                WHERE reason_kind IN ('CLAIM_DISBURSE','REVERSAL')
+            """) == -total
+
+        assert flush()
+        logs = [log for _, log in runs] + [capsys.readouterr().out]
+        snapshots = []
+        for log in logs:
+            records = [json.loads(line) for line in log.splitlines() if "points.claim.adjudicated" in line]
+            events = {r["event_id"]: (r["ts"], Decimal(str(r["awarded_score"]))) for r in records}
+            assert len(records) == len(events) == 3
+            assert sum(score for _, score in events.values()) == total
+            snapshots.append(events)
+        assert snapshots[0] == snapshots[1] == snapshots[2]
