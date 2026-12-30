@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import __version__, admin, claims, db, leaderboard, quotes
-from .events import emit
+from .events import emit, flush
 from .experiments import load_config
 from .pools import read_pool
 
@@ -63,6 +63,7 @@ def create_app(*, database_url: str | None = None, service_token: str | None = N
                     await heartbeat
         finally:
             await pool.close()
+            await asyncio.to_thread(flush)
 
     api = FastAPI(title="ProofMesh Points", version=__version__, lifespan=lifespan,
                   openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
@@ -80,6 +81,7 @@ def create_app(*, database_url: str | None = None, service_token: str | None = N
 
     api.include_router(quotes.router)
     api.include_router(leaderboard.router)
+    api.include_router(leaderboard.internal_router, dependencies=[Depends(authorize)])
     api.include_router(admin.router, dependencies=[Depends(authorize)])
     api.include_router(claims.router, dependencies=[Depends(authorize)])
     return api
