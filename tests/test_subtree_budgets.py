@@ -1,6 +1,7 @@
 """Offline and PostgreSQL replay of authenticated Host tree receipts."""
 
 import asyncio
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -222,6 +223,35 @@ async def test_default_preserves_legacy_leaves_and_shares(api):
     assert (await client.post("/v1/claims", json=invalidation)).status_code == 503
     assert not await pool.fetchval("SELECT 1 FROM pm_points.split_invalidations")
     assert await pool.fetchval("SELECT count(*) FROM pm_points.claim_decisions") == 4
+
+
+@pytest.mark.parametrize("activated", [False, True], ids=["staged-rollback", "activated-split"])
+async def test_root_quote_depends_on_activation_not_version(subtree_api, activated):
+    # Both roots were reopened at v2. Only an activated split freezes a cap,
+    # even when its first receipt has not yet reached the points service.
+    client, pool = subtree_api
+    await post(client, "/admin/v1/policy", {"active_mode": "boost_dynamic_v1"})
+    quote = (await post(client, "/v1/quotes", {
+        "user_id": "Bob", "member_login": "Bob",
+        "targets": [{"target_key": "node:t:p", "difficulty": "normal", "stalled_hours": 72}],
+    }))["quotes"][0]
+    assert datetime.fromisoformat(quote["expires_at"]) - datetime.fromisoformat(
+        quote["locked_at"]
+    ) == timedelta(hours=3)
+    assert quote["quoted_score"] > 6
+    proof = receipt("t", branch("p", 0), author="Bob", node_version=2)
+    if activated:
+        proof["evidence"]["root_budget_difficulty"] = "normal"
+    award = await post(client, "/v1/claims", proof)
+    expected = 6 if activated else quote["quoted_score"]
+    assert award["decision_code"] == "GRANTED_LOCKED_QUOTE"
+    assert award["matched_quote_id"] == quote["quote_id"]
+    assert award["awarded_score"] == expected
+    assert await post(client, "/v1/claims", proof) == award
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 1
+    assert tuple(await pool.fetchrow("""
+        SELECT subtree_cap, spent FROM pm_points.subtree_budgets WHERE task_id='t' AND node_id='p'
+    """)) == (Decimal(str(expected)),) * 2
 
 
 async def test_replan_order_cannot_raise_frozen_cap(subtree_api):
