@@ -27,6 +27,62 @@ Set `PROOFMESH_POINTS_SERVICE_URL` and `PROOFMESH_POINTS_SERVICE_TOKEN` in the H
 - For PMEV, configure a separate `PROOFMESH_PMEV_SETTLEMENT_TOKEN` in the Host and trusted local coordinator. Send a Bearer-authenticated `POST /internal/verifiers/settle-window` with UTC `window_start` at minute 00 or 30 and a complete `workers` array after the window closes. Each entry carries `worker_id`, `user_id`, `member_login`, `uptime_ratio`, `env_fault_count`, `timeout_reject_count`, `verified_jobs_weighted`, `sandbox_ok` and `lcas_warm`. Retry the same window with the same roster. Uptime estimates and settlement use the configured half-hour slice. The first eligible claim reserves the sum of independently rounded shares. If free funds cannot cover that sum, Points returns 503 before recording the window or decision. The admin pool balance includes unpaid shares, so only `available_balance - reserved` is free for other windows. Each credit reduces both balances. Retry HTTP 503 with the same payload and key after replenishment, including for windows opened before reservations were introduced.
 - The solve, compute and experiment buckets start at 65%, 25% and 10% of capacity. Only locked solve claims may use the 15% reserve. Compute allocates 30% of its half-hour budget to eligible standby and 70% by work. The experiment pool cannot overdraw. Reads expose `/v1/leaderboard`, `/v1/members/{user_id}/quota-snapshot` and `/v1/incentive-policy-public`.
 
+### Split settlements and rollout
+
+Before enabling this with the Host, drain its old outbox and deploy the matching
+Host change. Require a fresh successful FULL receipt for the current tree.
+An HTTP success, an accepted proposal, a verified descendant, or a preflight
+status alone does not constitute that evidence. A trusted Lean FULL receipt
+can be written during preflight. It does not certify external publication.
+A proof receipt contains a
+`subtree_path` from the owning root through the credited node, inclusive.
+Each item supplies the node ID, difficulty and count of live direct children
+at settlement. Include open siblings. Exclude pruned branches and DAG references.
+Only the trusted Host may construct the path or attest to a merge.
+
+```json
+{"claim_type":"DECOMP_ACCEPTED","idempotency_key":"merge-42","user_id":"alice","member_login":"alice","target_key":"decomp:t:r","difficulty":"normal","evidence":{"task_id":"t","node_id":"r","node_version":3,"verifier_verdict":"ACCEPTED","merged":true,"subtree_path":[{"node_id":"r","difficulty":"normal","child_count":2}],"self_decomposed":false,"reduction_bps":10000}}
+```
+
+A decomposition quote is an estimate conditional on a merge. Early and old
+per-leaf claims return `PENDING_SUBTREE_MERGE` without consuming quotes or
+crediting balances. Send a separate request key for the completed merge.
+Each split can receive one award. The subtree budget comes from the original
+difficulty (2, 6 or 14 points). Each fork reserves at most one fifth for the
+splitter. Divide the remaining four fifths among the direct children, bounded
+by each child's difficulty. Floor each operation to cents. A single successor
+inherits up to the full budget and generates no dividend. Repeated templates
+earn no dividend. Use the effective reduction in basis points (0 to 10000,
+default 10000), divide by four for a wholly self-solved subtree, and divide by
+one plus the number of confirmed invalidations. A deeply nested branch may have
+less than one cent left, in which case settlement grants zero. These ceilings apply to every
+live policy, locked quote and fallback. An unsplit proof keeps the original quote.
+
+The authenticated Host posts a confirmed invalidation to `/v1/claims`.
+
+```json
+{"claim_type":"SPLIT_INVALIDATED","idempotency_key":"prune-42","user_id":"alice","member_login":"alice","task_id":"t","node_id":"r","node_version":3,"reason":"REPLAN"}
+```
+
+Use `TAUTOLOGICAL_SPLIT` only after confirmation. Keep the original split
+version and author. The service records one invalidation per task, node and
+version. It reverses the matching split credits atomically, preserves proof
+credits, and prevents a delayed merge from paying that version. It reports
+`low_quality_split_penalty` in the response and the private Host quota
+snapshot. Reversals refund the funding pools without resetting branch spending.
+
+Migration 007 preserves earlier balances and exact retries. A pre-upgrade
+payment history without branch budgets blocks fresh claims for that task
+(`REJECTED_UNMIGRATED_SUBTREE`). Reconcile those histories before enabling
+settlement on existing tasks. Old credits missing task, node or version need
+manual reconciliation. A pathless legacy proof can only settle one direct root
+for a fresh task. Do not mix old and new producers. On rollback, pause the
+outbox and preserve the database and pending events for reconciliation.
+
+Run `python -m pytest -q tests/test_subtree_budgets.py tests/test_split_invalidations.py`
+with `POINTS_TEST_DATABASE_URL` pointing to a disposable PostgreSQL 16 instance
+with database creation privileges. The offline replay also works without a DSN.
+
 ### Reversing an award
 
 Send an authenticated `POST /v1/claims` with a new request key and exactly one original reference. Use the original response's `ledger_event_id` as `original_ledger_id`, or replace that field with `original_idempotency_key`.
@@ -42,7 +98,7 @@ A successful reversal returns `decision_code="REVERSED"` and a negative `awarded
 Use the same service authentication for `GET /v1/quota-snapshot?member_login=alice&member_login=bob`. Supply up to 200 exact logins. The response groups balances by login, preserves first-request order and gives unknown logins zero extra leases. Omit the batch to page through all logins in ascending order. Set `limit` from 1 to 200 (default 100) and pass each non-null `next_after` as `after` for the next page.
 
 ```json
-{"snapshot_ts":"2026-12-30T00:00:00Z","policy_epoch":"initial","members":[{"member_login":"alice","extra_leases":1}],"next_after":null}
+{"snapshot_ts":"2026-12-30T00:00:00Z","policy_epoch":"initial","members":[{"member_login":"alice","extra_leases":1,"low_quality_split_penalty":0}],"next_after":null}
 ```
 
 Each page reads balances and policy epoch together. Cache briefly, refresh on epoch change and fall back to the Host default quota on failure.

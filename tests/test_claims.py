@@ -130,7 +130,7 @@ async def check_compute_window(client, identity):
 
 
 async def check_rolled_quote(client, pool, user, identity):
-    task, node = f"task-{identity}", "proof-historical"
+    task, node = f"historical-{identity}", "proof-historical"
     canonical = f"node:{task}:{node}"
     historical_id = f"qt_historical_{identity}"
     settled = datetime.now(UTC) - timedelta(hours=2)
@@ -160,7 +160,7 @@ async def check_rolled_quote(client, pool, user, identity):
 
 
 async def check_experiment_insolvency(client, pool, user, identity):
-    task, node = f"task-{identity}", "proof-experimental"
+    task, node = f"experimental-{identity}", "proof-experimental"
     canonical = f"node:{task}:{node}"
     quote_id = f"qt_experimental_{identity}"
     receipt_id = f"host:experimental:{identity}"
@@ -368,12 +368,18 @@ async def test_colon_pairs_have_independent_quotes_and_credits(settlement, decom
             "evidence": {"task_id": task, "node_id": node,
                          "verifier_verdict": "ACCEPTED" if decomposition else "VERIFIED"},
         }
+        if decomposition:
+            receipt["difficulty"] = targets[i]["difficulty"]
+            receipt["evidence"].update(merged=True, node_version=1, subtree_path=[
+                {"node_id": node, "difficulty": receipt["difficulty"], "child_count": 2},
+            ])
         wrong = await client.post("/v1/claims", json=receipt)
         assert wrong.json()["decision_code"] == "REJECTED_INVALID_RECEIPT"
         receipt.update(idempotency_key=uuid4().hex, target_key=keys[i])
         award = (await client.post("/v1/claims", json=receipt)).raise_for_status().json()
         assert award["matched_quote_id"] == quotes[i]["quote_id"]
-        assert award["awarded_score"] == quotes[i]["quoted_score"]
+        limit = (0.4, 2.8)[i] if decomposition else quotes[i]["quoted_score"]
+        assert award["awarded_score"] == min(limit, quotes[i]["quoted_score"])
         assert await conn.fetchval("SELECT target_key FROM pm_points.credit_ledger WHERE ledger_id=$1",
                                    award["ledger_event_id"]) == proof_key(task, node)
         receipt.update(idempotency_key=uuid4().hex, target_key="node:a:b:c")

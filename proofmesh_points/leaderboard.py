@@ -96,24 +96,38 @@ async def host_quota_snapshot(
     after: Login | None = None,
     limit: int = Query(100, ge=1, le=200),
 ):
-    """One statement snapshot per page. Host only needs the lease increment."""
+    """Include penalties only in the authenticated Host snapshot."""
     if member_login and after:
         raise HTTPException(422, "Choose either a login batch or a page cursor")
     async with request.app.state.pool.acquire() as conn:
         rows = await conn.fetch("""
+            WITH penalties AS (
+                SELECT DISTINCT ON (user_id) user_id, member_login,
+                       count(*) OVER (PARTITION BY user_id) AS strikes
+                FROM pm_points.split_invalidations
+                ORDER BY user_id, created_at DESC, idempotency_key
+            ), identities AS (
+                SELECT coalesce(b.member_login,p.member_login) AS member_login,
+                       coalesce(b.total_score,0) AS total_score, coalesce(p.strikes,0) AS strikes
+                FROM pm_points.member_balances b FULL JOIN penalties p USING(user_id)
+            )
             SELECT statement_timestamp() AS snapshot_ts, policy_epoch, page.*
             FROM pm_points.policy_settings LEFT JOIN (
-                SELECT member_login, sum(total_score) AS score
-                FROM pm_points.member_balances
+                SELECT member_login, sum(total_score) AS score, sum(strikes) AS penalty
+                FROM identities
                 WHERE member_login > $1 AND ($2::text[] IS NULL OR member_login=ANY($2))
                 GROUP BY member_login ORDER BY member_login LIMIT $3
             ) page ON true
             WHERE singleton ORDER BY member_login
         """, after or "", member_login, None if member_login else limit + 1)
-    hints = {row["member_login"]: extra_leases(row["score"]) for row in rows if row["member_login"]}
+    hints = {
+        row["member_login"]: (extra_leases(row["score"]), int(row["penalty"]))
+        for row in rows if row["member_login"]
+    }
     names = list(dict.fromkeys(member_login)) if member_login else list(hints)[:limit]
     return {
         "snapshot_ts": rows[0]["snapshot_ts"], "policy_epoch": rows[0]["policy_epoch"],
-        "members": [{"member_login": name, "extra_leases": hints.get(name, 0)} for name in names],
+        "members": [{"member_login": name, "extra_leases": hints.get(name, (0, 0))[0],
+                     "low_quality_split_penalty": hints.get(name, (0, 0))[1]} for name in names],
         "next_after": names[-1] if not member_login and len(hints) > limit else None,
     }

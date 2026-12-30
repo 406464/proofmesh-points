@@ -28,6 +28,7 @@ from .claims_lib.models import (
     RequestKey,
     Reversal,
     RetryableClockSkew,
+    SplitInvalidated,
     WindowReceipt,
     WorkerReceipt,
 )
@@ -80,7 +81,10 @@ router = APIRouter()
 
 
 @router.post("/v1/claims")
-async def submit_claim(request: Request, claim: Annotated[Claim | Reversal, Field(discriminator="claim_type")]):
+async def submit_claim(
+    request: Request,
+    claim: Annotated[Claim | Reversal | SplitInvalidated, Field(discriminator="claim_type")],
+):
     started = perf_counter()
     try:
         async with request.app.state.pool.acquire() as conn, conn.transaction():

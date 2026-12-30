@@ -87,35 +87,65 @@ def ancestor_score(leaf_score: float, depth: int, same_author: bool) -> float:
     return math.ldexp(leaf_score * 0.2, -depth) * (0.25 if same_author else 1.0)
 
 
+def descendant_cents(cap: int, child_count: int) -> int:
+    return cap * 4 // 5 if child_count > 1 else cap
+
+
 def legacy_contributions(nodes: Sequence[Feature]) -> dict[str, float]:
-    """Return host-equivalent member totals for a task's node history."""
-    by_id = {node["node_id"]: node for node in nodes}
-    children: dict[object, list[str]] = {}
+    """Replay one current tree using integer cents and explicit merge evidence."""
+    children: dict[object, list[Feature]] = {}
+    seen = set()
     for node in nodes:
-        if node.get("status") != "PRUNED":
-            children.setdefault(node.get("parent_node_id"), []).append(str(node.get("statement", "")))
-    repeated = {key for key, statements in children.items() if repeated_template(statements)}
-    totals: dict[str, float] = {}
-    for leaf in nodes:
-        solver = _host_member(leaf.get("contributor"))
-        if leaf.get("status") != "VERIFIED" or not solver:
+        if node.get("status") == "PRUNED":
             continue
-        base = DIFFICULTIES[leaf["difficulty"]]
-        totals[solver] = totals.get(solver, 0.0) + base
-        parent_id = leaf.get("parent_node_id")
-        visited = set()
-        depth = 0
-        while parent_id in by_id and parent_id not in visited:
-            parent = by_id[parent_id]
-            if parent.get("status") == "PRUNED":
-                break
-            visited.add(parent_id)
-            author = _host_member(parent.get("contributor"))
-            if parent.get("status") == "DECOMPOSED" and author and parent_id not in repeated:
-                totals[author] = totals.get(author, 0.0) + ancestor_score(base, depth, author == solver)
-            parent_id = parent.get("parent_node_id")
-            depth += 1
-    return totals
+        if not isinstance(node.get("node_id"), str) or not node["node_id"] or node["node_id"] in seen:
+            raise ValueError("Invalid or duplicate node")
+        seen.add(node["node_id"])
+        children.setdefault(node.get("parent_node_id"), []).append(node)
+    roots = children.get(None, [])
+    if len(roots) != 1:
+        return {}
+
+    def base(node):
+        return DIFFICULTIES[node.get("difficulty", "normal")] * 100
+
+    stack = [(roots[0], base(roots[0]))]
+    order = []
+    while stack:
+        node, cap = stack.pop()
+        kids = children.get(node["node_id"], [])
+        dividend = cap // 5 if len(kids) >= 2 else 0
+        order.append((node, kids, cap, dividend))
+        for kid in kids:
+            stack.append((kid, min(base(kid), descendant_cents(cap, len(kids)) // len(kids))))
+
+    closed = set()
+    authors = {}
+    totals: dict[str, int] = {}
+    for node, kids, cap, dividend in reversed(order):
+        key = node["node_id"]
+        member = _host_member(node.get("contributor"))
+        if not kids:
+            if node.get("status") != "VERIFIED":
+                continue
+            authors[key] = member.lower()
+            amount = cap
+        else:
+            if node.get("merged") is not True or any(k["node_id"] not in closed for k in kids):
+                continue
+            solvers = {authors[k["node_id"]] for k in kids} - {""}
+            authors[key] = next(iter(solvers)) if len(solvers) == 1 else None if solvers else ""
+            statements = [str(k.get("statement", "")) for k in kids]
+            bps = max(0, min(10_000, int(node.get("reduction_bps", 10_000))))
+            penalty = max(0, int(node.get("low_quality_split_penalty", 0)))
+            same = authors[key] == member.lower()
+            amount = (dividend // (4 if same else 1)) * bps // (10_000 * (1 + penalty))
+            if not solvers or repeated_template(statements) or node.get("invalidated"):
+                amount = 0
+        closed.add(key)
+        if member and amount:
+            totals[member] = totals.get(member, 0) + amount
+    return {member: cents / 100 for member, cents in totals.items()}
 
 
 def _same_author(feature: Feature) -> bool:
@@ -149,11 +179,11 @@ def has_verified_leaf(feature: Feature) -> bool:
     return feature.get("verified_leaf") is True and bool(feature.get("source_leaf"))
 
 
-def _base_scores(features: Sequence[Feature], *, allow_early_acceptance: bool) -> np.ndarray:
+def _base_scores(features: Sequence[Feature]) -> np.ndarray:
     base = np.array([DIFFICULTIES.get(f.get("difficulty", "normal"), 6) for f in features], dtype=float)
     for index, feature in enumerate(features):
         if feature.get("claim_type") == "DECOMP_ACCEPTED" or feature.get("target_type") == "decomposition":
-            if allow_early_acceptance or has_verified_leaf(feature):
+            if feature.get("merged") is True or feature.get("estimate_only") is True:
                 base[index] = _decomposition(feature, base[index])
             else:
                 base[index] = 0.0
@@ -161,7 +191,7 @@ def _base_scores(features: Sequence[Feature], *, allow_early_acceptance: bool) -
 
 
 def legacy_v1(features: Sequence[Feature], _theta: float) -> np.ndarray:
-    return _base_scores(features, allow_early_acceptance=False)
+    return _base_scores(features)
 
 
 @lru_cache(maxsize=4)
@@ -203,9 +233,7 @@ def boost_dynamic_v1(features: Sequence[Feature], theta: float) -> np.ndarray:
         ]
         for f in features
     ])
-    # Unlike the historical policy, the live boost can also reward the
-    # acceptance of a valid split before a descendant is proven.
-    bases = _base_scores(features, allow_early_acceptance=True)
+    bases = _base_scores(features)
     return np.clip(bases * _boost_multiplier(matrix)
                    * min(max(numeric(theta, 1), 0.4), 1.5), 0, SCORE_LIMIT)
 

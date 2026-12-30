@@ -149,6 +149,7 @@ class QuoteResponse(BaseModel):
 
 def public_quote(row: dict, *, cache_hit: bool) -> PublicQuote:
     estimated_uptime = row["policy_id"] == "verifier_slice_v1"
+    split = row["target_key"].startswith(("decomp:", "decomp2:"))
     return PublicQuote(
         target_key=row["target_key"], quoted_score=float(row["quoted_score"]),
         reward_tier=row["reward_tier"],
@@ -156,5 +157,6 @@ def public_quote(row: dict, *, cache_hit: bool) -> PublicQuote:
                       else REWARD_BADGES[row["reward_tier"]]),
         quote_id=row["quote_id"], locked_at=row["locked_at"], expires_at=row["expires_at"],
         cache_hit=cache_hit,
-        score_hint="estimated_per_30m_window" if estimated_uptime else None,
+        score_hint=("estimated_per_30m_window" if estimated_uptime else
+                    "estimated_after_merge_subject_to_subtree_cap" if split else None),
     )

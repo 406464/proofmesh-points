@@ -9,7 +9,7 @@ from ..events import emit
 from ..experiments import Pricing, load_config, price_batch, record_evaluations
 from ..pools import InsufficientFunds, debit_pool, read_pool, record_credit
 from ..quotes import lock_quote_user, outstanding_experiment_delta, proof_key
-from ..strategies import has_verified_leaf
+from .budgets import path_for, remaining
 from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew
 from .receipts import proof_target, read_compute
 from .storage import balance, database_now, lock_name
@@ -32,6 +32,7 @@ async def adjudicate(
     historical = False
     config = None
     target = None
+    budget = None
     reserved_window = None
     if compute:
         result = await read_compute(conn, claim, max_retryable_future_skew_secs)
@@ -47,13 +48,18 @@ async def adjudicate(
         if claim.claim_type == "DECOMP_ACCEPTED" and target["same_template"]:
             response["decision_code"] = "REJECTED_INELIGIBLE_DECOMPOSITION"
             return response, pool_id, False
-        if target["source_leaf"]:
-            # One share per verified descendant. Do not consume the separate
-            # fixed-price acceptance quote for the ancestor itself.
-            canonical = "share:" + json.dumps(
-                [target["task_id"], target["node_id"], target["source_leaf"]],
-                separators=(",", ":"), ensure_ascii=False,
-            )
+        if claim.claim_type == "DECOMP_ACCEPTED":
+            # A verified child (including old source_leaf share receipts) is
+            # not a merge. A later FULL event needs its own immutable key.
+            if target["source_leaf"] or claim.evidence.get("merged") is not True:
+                response["decision_code"] = "PENDING_SUBTREE_MERGE"
+                return response, pool_id, False
+            target["merged"] = True
+        try:
+            path = path_for(claim)
+        except ValueError:
+            return response, pool_id, False
+        await lock_name(conn, "subtree", target["task_id"])
 
     await lock_name(conn, "target", f"{claim.claim_type}:{canonical}")
     duplicate = await conn.fetchval(
@@ -80,9 +86,7 @@ async def adjudicate(
     theta = 1.0
     if not compute:
         quote_target = canonical
-        if target["source_leaf"]:
-            quote_target = None
-        elif claim.claim_type == "DECOMP_ACCEPTED":
+        if claim.claim_type == "DECOMP_ACCEPTED":
             try:
                 quote_target = proof_key(target["task_id"], target["node_id"], decomposition=True)
             except ValueError:
@@ -104,6 +108,14 @@ async def adjudicate(
         # Renewal and archival share the member lock with settlement, keeping the
         # selected quote immutable until the award and consumption commit.
         await lock_quote_user(conn, claim.user_id)
+        budget = await remaining(conn, claim, path)
+        if isinstance(budget, str):
+            response["decision_code"] = budget
+            return response, pool_id, False
+        if budget.limit.is_finite():
+            target["subtree_cap"] = budget.path[-1].cap / 100
+            target["low_quality_split_penalty"] = budget.penalty
+            response.update(subtree_cap=target["subtree_cap"], award_limit=float(budget.adjusted(budget.limit)))
         quote = await conn.fetchrow(
             """SELECT * FROM pm_points.score_quotes
                WHERE user_id=$1 AND target_key=$2 AND consumed_at IS NULL
@@ -136,12 +148,7 @@ async def adjudicate(
                                          member_login=claim.member_login,
                                          theta=theta, config=config)
 
-        # Older legacy locks priced acceptance as a descendant share. Only
-        # a validated source leaf can earn that share, even after a mode switch.
-        if (claim.claim_type == "DECOMP_ACCEPTED" and pricing.policy == "legacy_v1"
-                and not has_verified_leaf(claim.evidence)):
-            response["decision_code"] = "REJECTED_ZERO_AWARD"
-            return response, pool_id, False
+        pricing = budget.constrain(pricing)
 
     ledger_id = f"led_{uuid4().hex}"
     awarded = pricing.score.quantize(CENT)
@@ -172,6 +179,8 @@ async def adjudicate(
                 await debit_pool(conn, pool_id, awarded - delta, ref_claim_id=ledger_id,
                                  policy_id=pricing.policy, settle_locked=quote is not None,
                                  reserved_window=reserved_window)
+            if budget:
+                await budget.charge(conn, awarded)
             member = await record_credit(
                 conn, ledger_id=ledger_id, idempotency_key=claim.idempotency_key, user_id=claim.user_id,
                 member_login=claim.member_login, pool_id=pool_id, claim_type=claim.claim_type,

@@ -71,8 +71,8 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                     target = targets[key]
                     data = target.model_dump(exclude_none=True, exclude_defaults=True)
                     if target.target_type == "decomposition":
-                        # Descendant shares settle separately and never use this lock.
-                        data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED", verified_leaf=False)
+                        # This is an estimate, never authority to settle before a FULL merge.
+                        data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED", estimate_only=True)
                     target_data.append(data)
                 feature_args = {
                     "member_login": query.member_login,

@@ -114,19 +114,21 @@ def decomposition(key, **evidence):
 
 
 @pytest.mark.parametrize("quote_kind", ["unquoted", "fresh", "post", "preexisting"])
-async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind):
+async def test_legacy_decomposition_pays_only_for_merged_subtree(api, quote_kind):
     client, pool = api
     await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
     if quote_kind == "fresh":
         response = await client.get("/v1/quotes", params={"user_id": "alice", "target_keys": "decomp:t:n"})
-        assert response.raise_for_status().json()["quotes"][0]["quoted_score"] == 0
+        estimate = response.raise_for_status().json()["quotes"][0]
+        assert estimate["quoted_score"] == 1.2
+        assert estimate["score_hint"] == "estimated_after_merge_subject_to_subtree_cap"
     elif quote_kind == "post":
         # Extra target fields cannot turn an acceptance lock into a share.
         result = await post(client, "/v1/quotes", {
             "user_id": "alice",
             "targets": [{"target_key": "decomp:t:n", "verified_leaf": True, "source_leaf": "child"}],
         })
-        assert result["quotes"][0]["quoted_score"] == 0
+        assert result["quotes"][0]["quoted_score"] == 1.2
     elif quote_kind == "preexisting":
         await pool.execute("""
             INSERT INTO pm_points.score_quotes
@@ -141,7 +143,7 @@ async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind
     now = await pool.fetchval("SELECT clock_timestamp()")
     acceptance = decomposition("accept", settled_at=now.timestamp())
     denied = await post(client, "/v1/claims", acceptance)
-    assert denied["decision_code"] == "REJECTED_ZERO_AWARD"
+    assert denied["decision_code"] == "PENDING_SUBTREE_MERGE"
     assert not denied["granted"] and denied["awarded_score"] == 0
     assert not await pool.fetchval("SELECT 1 FROM pm_points.pool_ledger WHERE delta < 0")
     assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
@@ -150,8 +152,12 @@ async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind
     if quote_kind == "preexisting":
         await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
     child = decomposition("share", verified_leaf=True, source_leaf="child", solver_login="bob", ancestor_depth=0)
-    award = await post(client, "/v1/claims", child)
-    assert award["decision_code"] == "GRANTED_REALTIME"
+    assert (await post(client, "/v1/claims", child))["decision_code"] == "PENDING_SUBTREE_MERGE"
+    closed = decomposition("merged", merged=True, node_version=1, subtree_path=[
+        {"node_id": "n", "difficulty": "normal", "child_count": 2},
+    ])
+    award = await post(client, "/v1/claims", closed)
+    assert award["decision_code"] == ("GRANTED_REALTIME" if quote_kind == "unquoted" else "GRANTED_LOCKED_QUOTE")
     assert award["awarded_score"] == award["user_total_score_after"] == 1.20
     assert await pool.fetchval("""
         SELECT sum(delta) FROM pm_points.pool_ledger WHERE pool_id='solve_pool' AND delta < 0
@@ -159,7 +165,7 @@ async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind
 
 
 @pytest.mark.parametrize("locked", [False, True])
-async def test_boost_decomposition_pays_on_acceptance(api, locked):
+async def test_boost_decomposition_waits_even_with_a_locked_quote(api, locked):
     client, pool = api
     await post(client, "/admin/v1/policy", {"active_mode": "boost_dynamic_v1"})
     if locked:
@@ -168,12 +174,17 @@ async def test_boost_decomposition_pays_on_acceptance(api, locked):
         })
         quoted = result["quotes"][0]
         await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
-    award = await post(client, "/v1/claims", decomposition("accept"))
+    pending = await post(client, "/v1/claims", decomposition("accept"))
+    assert pending["decision_code"] == "PENDING_SUBTREE_MERGE" and not pending["granted"]
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+    award = await post(client, "/v1/claims", decomposition("merged", merged=True, node_version=1, subtree_path=[
+        {"node_id": "n", "difficulty": "normal", "child_count": 2},
+    ]))
     assert award["granted"] and award["awarded_score"] > 0
     if locked:
         assert award["matched_quote_id"] == quoted["quote_id"]
-        assert award["awarded_score"] == quoted["quoted_score"]
-    assert await pool.fetchval("SELECT legacy_equiv_score FROM pm_points.credit_ledger") == 0
+        assert award["awarded_score"] == min(1.2, quoted["quoted_score"])
+    assert await pool.fetchval("SELECT legacy_equiv_score FROM pm_points.credit_ledger") == Decimal("1.20")
 
 
 async def test_concurrent_split_refund_replay_and_conflicts(api, capsys):
@@ -276,12 +287,14 @@ async def test_quota_auth_batch_pages_and_projection(api):
     assert set(batch) == {"snapshot_ts", "policy_epoch", "members", "next_after"}
     assert batch["policy_epoch"] == epoch and datetime.fromisoformat(batch["snapshot_ts"]).tzinfo == UTC
     assert batch["members"] == [
-        {"member_login": "carol", "extra_leases": 4}, {"member_login": "alice", "extra_leases": 1},
-        {"member_login": "unknown", "extra_leases": 0},
+        {"member_login": "carol", "extra_leases": 4, "low_quality_split_penalty": 0},
+        {"member_login": "alice", "extra_leases": 1, "low_quality_split_penalty": 0},
+        {"member_login": "unknown", "extra_leases": 0, "low_quality_split_penalty": 0},
     ]
     assert batch["next_after"] is None
     page = (await client.get(path, params={"limit": 2})).json()
-    assert page["members"] == [batch["members"][1], {"member_login": "bob", "extra_leases": 0}]
+    assert page["members"] == [batch["members"][1],
+                               {"member_login": "bob", "extra_leases": 0, "low_quality_split_penalty": 0}]
     assert page["next_after"] == "bob"
     tail = (await client.get(path, params={"limit": 2, "after": page["next_after"]})).json()
     assert tail["members"] == batch["members"][:1] and tail["next_after"] is None
