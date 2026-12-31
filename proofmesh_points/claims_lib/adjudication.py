@@ -269,6 +269,10 @@ async def adjudicate(
             if target is None:
                 target = {"target_key": canonical, "claim_type": claim.claim_type,
                           "env_fault_count": 0, "healthy_core_hours": 0.5}
+            if budget is not None and budget.limit.is_finite():
+                # Snapshot the pre-debit allowance. The branch's nominal cap may
+                # exceed what was still available when this claim settled.
+                target.update(subtree_limit_cents=int(budget.limit * 100), reduction_bps=budget.reduction_bps)
             if target:
                 await record_evaluations(
                     conn, "claim", claim.idempotency_key, target, pricing, claim.user_id,

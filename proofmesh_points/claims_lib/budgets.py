@@ -1,10 +1,10 @@
 """Task-serialized conservation for verified split trees, in integer cents."""
 
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, Decimal
+from decimal import Decimal
 
 from ..experiments import Pricing
-from ..strategies import DIFFICULTIES, descendant_cents
+from ..strategies import DIFFICULTIES, adjust_subtree_price, descendant_cents
 from .models import CENT, ZERO, Claim
 
 
@@ -68,8 +68,7 @@ class Budget:
 
     def adjusted(self, price: Decimal) -> Decimal:
         # Apply the user penalty even to quotes already lower than the cap.
-        value = min(price, self.limit) * self.reduction_bps / (10_000 * (1 + self.penalty))
-        return value.quantize(CENT, rounding=ROUND_DOWN)
+        return adjust_subtree_price(price, self.limit, self.reduction_bps, self.penalty)
 
     def constrain(self, pricing: Pricing) -> Pricing:
         score = self.adjusted(pricing.score)

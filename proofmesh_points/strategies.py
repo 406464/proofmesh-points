@@ -6,7 +6,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from functools import lru_cache
 
 import numpy as np
@@ -89,6 +89,12 @@ def ancestor_score(leaf_score: float, depth: int, same_author: bool) -> float:
 
 def descendant_cents(cap: int, child_count: int) -> int:
     return cap * 4 // 5 if child_count > 1 else cap
+
+
+def adjust_subtree_price(price: Decimal, limit: Decimal, reduction_bps: int, penalty: int) -> Decimal:
+    """Apply a settlement's remaining allowance and discounts once, in that order."""
+    value = min(price, limit) * reduction_bps / (10_000 * (1 + penalty))
+    return value.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
 
 
 def legacy_contributions(nodes: Sequence[Feature]) -> dict[str, float]:

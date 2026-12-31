@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 import json
 
-from .strategies import POLICIES, canonical, evaluate_batch, numeric
+from .strategies import POLICIES, adjust_subtree_price, canonical, evaluate_batch, numeric
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +158,16 @@ async def _record(conn, event_kind, event_key, policy, feature, baseline, simula
     """, event_kind, event_key, policy, remainder, paid)
 
 
+def simulated_claim_score(features: dict, price: Decimal) -> Decimal:
+    """Compare models at the same observed budget, without replaying the live ledger."""
+    limit = features.get("subtree_limit_cents")
+    if limit is None:
+        # Historical rows only recorded a branch cap, not the remaining limit.
+        return price
+    return adjust_subtree_price(price, Decimal(limit) / 100, features["reduction_bps"],
+                                features["low_quality_split_penalty"])
+
+
 async def record_evaluations(conn, event_kind, event_key, target, pricing, user_id, *,
                              member_login="", user_features=None, theta=1.0, config=None,
                              awarded_score=None):
@@ -205,6 +215,8 @@ async def record_batch(conn, event_kind, entries, user_id, *, member_login="",
                 score = simulated[policy][index]
                 if feature.get("claim_type") == "VERIFIER_UPTIME_30M":
                     score = Decimal(str(awarded or 0))
+                else:
+                    score = simulated_claim_score(feature, score)
                 await _record(conn, event_kind, event_key, policy, feature, pricing.baseline_score,
                               score, None, shadow=True)
 

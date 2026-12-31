@@ -1,12 +1,14 @@
 """Offline and PostgreSQL replay of authenticated Host tree receipts."""
 
 import asyncio
+import json
 from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
 
 from proofmesh_points.claims_lib.budgets import Budget
+from proofmesh_points.cli import replay
 from proofmesh_points.strategies import subtree_contributions
 from scripts.verify_staging_invariants import post
 
@@ -20,6 +22,16 @@ def test_low_quotes_are_still_penalized_and_rounded_down():
 def test_offline_null_root_is_rejected():
     with pytest.raises(ValueError):
         subtree_contributions([{"node_id": None}])
+
+
+def test_replay_uses_remaining_limit_before_reduction_and_penalty():
+    # A branch cap alone on historical rows does not tell us the remaining limit.
+    old = {"difficulty": "normal", "subtree_cap": 6}
+    current = {**old, "claim_type": "DECOMP_ACCEPTED", "subtree_enabled": True, "merged": True,
+               "subtree_limit_cents": 87, "reduction_bps": 5000, "low_quality_split_penalty": 1}
+    events = [{"occurred_at": "2026-12-01T00:00:00Z", "features": feature} for feature in (old, current)]
+    report = replay(events, "legacy_v1", capacity=100, refill_per_hour=0)
+    assert report["policies"]["legacy_v1"]["total_score"] == pytest.approx(6 + .21)
 
 
 def branch(node, count, difficulty="normal"):
@@ -90,6 +102,31 @@ async def test_concurrent_tree_caps_and_duplicate_merge(subtree_api, fanout, pol
     for path in [[branch("other", 0)], [branch("other", 2), branch("another", 0)]]:
         invalid = await post(client, "/v1/claims", receipt("t", *path))
         assert invalid["decision_code"] == "REJECTED_SUBTREE_MISMATCH"
+
+
+async def test_budgeted_shadows_and_replay_share_claim_limits_not_quote_prices(subtree_api):
+    client, pool = subtree_api
+    await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1", "shadow_policies": ["boost_dynamic_v1"]})
+    root = branch("root", 2)
+    leaf = receipt("t", root, branch("leaf", 0))
+    quote = (await post(client, "/v1/quotes", {
+        "user_id": leaf["user_id"], "targets": [{"target_key": leaf["target_key"]}],
+    }))["quotes"][0]
+    assert quote["quoted_score"] == 6
+    award = await post(client, "/v1/claims", leaf)
+    assert award["matched_quote_id"] == quote["quote_id"] and award["awarded_score"] == 2.4
+    assert await post(client, "/v1/claims", leaf) == award
+    rows = await pool.fetch("""
+        SELECT policy, simulated_score, awarded_score, features, occurred_at
+        FROM pm_points.experiment_evaluations WHERE event_kind='claim' AND event_key=$1
+    """, leaf["idempotency_key"])
+    assert {row["policy"] for row in rows} == {"actual", "legacy_v1", "boost_dynamic_v1"}
+    assert all(row["awarded_score"] == row["simulated_score"] == Decimal("2.40") for row in rows)
+    assert await pool.fetchval("SELECT sum(awarded_score) FROM pm_points.credit_ledger") == Decimal("2.40")
+    actual = next(row for row in rows if row["policy"] == "actual")
+    report = replay([{**dict(actual), "features": json.loads(actual["features"])}],
+                    "boost_dynamic_v1", capacity=100, refill_per_hour=0)
+    assert all(item["total_score"] == 2.40 for item in report["policies"].values())
 
 
 async def test_nested_split_cannot_spend_sibling_share_or_reset_after_refund(subtree_api):
