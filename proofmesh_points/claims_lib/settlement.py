@@ -15,6 +15,17 @@ from .models import ZERO, Claim, Reversal, SplitInvalidated
 from .storage import balance, lock_name
 
 
+def _validate_index_keys(claim: Claim | Reversal | SplitInvalidated) -> None:
+    # Model lengths count characters. The request key and the composite
+    # (task_id, node_id, node_version) index are constrained by encoded size.
+    if len(claim.idempotency_key.encode("utf-8")) > 1800:
+        raise HTTPException(422, "idempotency_key exceeds 1800 UTF-8 bytes")
+    if isinstance(claim, SplitInvalidated):
+        for field, value in (("task_id", claim.task_id), ("node_id", claim.node_id)):
+            if len(value.encode("utf-8")) > 512:
+                raise HTTPException(422, f"{field} exceeds 512 UTF-8 bytes")
+
+
 async def reverse_credit(conn, claim: Reversal):
     # Both reference forms serialize on the same original, even with different
     # request keys. Check for a winner in a new statement after acquiring the lock.
@@ -186,6 +197,10 @@ async def settle(
         }.issubset(response)
         pool_id = replay["pool_id"] if complete else None
         return response, pool_id, False, replay["created_at"]
+
+    # Keep exact replays and conflict detection for historical multibyte
+    # keys, but reject oversized new requests before any business writes.
+    _validate_index_keys(claim)
 
     if isinstance(claim, (Reversal, SplitInvalidated)):
         # Historical credits may lack an associated decision. Their keys are

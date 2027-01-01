@@ -3,9 +3,12 @@
 import asyncio
 import json
 import multiprocessing
+import random
 from contextlib import redirect_stdout
 from io import StringIO
 from decimal import Decimal
+
+import pytest
 
 from proofmesh_points.events import flush
 from scripts.verify_staging_invariants import post, scratch_database, service
@@ -32,6 +35,56 @@ def dividend(task="t"):
             "subtree_path": [{"node_id": "r", "difficulty": "normal", "child_count": 2}],
         },
     }
+
+
+@pytest.mark.parametrize("long_key", [True, False])
+async def test_uncompressible_invalidation_index_fields_are_rejected(subtree_api, long_key):
+    client, pool = subtree_api
+    rng = random.Random(357)
+
+    def text(size):
+        return "".join(chr(rng.randint(0x4E00, 0x9FFF)) for _ in range(size))
+
+    payload = invalidate(text(1200)) if long_key else invalidate(task_id=text(512), node_id=text(512))
+    assert (await client.post(CLAIMS, json=payload)).status_code == 422
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.split_invalidations")
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.claim_decisions")
+
+
+async def test_utf8_byte_limits_and_replay(subtree_api):
+    client, pool = subtree_api
+    key = "键" * 600  # 1800 bytes
+    ident = "题" * 170 + "ab"  # 512 bytes
+    for field, value in (("idempotency_key", key), ("task_id", ident), ("node_id", ident)):
+        bad = {**invalidate(), field: value + "x"}
+        reply = await client.post(CLAIMS, json=bad)
+        assert reply.status_code == 422 and field in reply.text
+    oversized = key + "x"
+    for payload in ({**dividend(), "idempotency_key": oversized},
+                    {"claim_type": "REVERSAL", "idempotency_key": oversized,
+                     "original_ledger_id": "missing"}):
+        assert (await client.post(CLAIMS, json=payload)).status_code == 422
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.claim_decisions")
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+    valid = invalidate(key, task_id=ident, node_id=ident)
+    reply = await post(client, CLAIMS, valid)
+    assert await post(client, CLAIMS, valid) == reply
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.split_invalidations") == 1
+
+
+async def test_historical_multibyte_decisions_still_replay(subtree_api):
+    client, pool = subtree_api
+    old = invalidate("键" * 700, task_id="题" * 200)
+    original = {"idempotency_key": old["idempotency_key"], "granted": False,
+                "decision_code": "SPLIT_ALREADY_INVALIDATED", "awarded_score": 0}
+    await pool.execute("""
+        INSERT INTO pm_points.claim_decisions (idempotency_key,request_payload,response)
+        VALUES ($1,$2::jsonb,$3::jsonb)
+    """, old["idempotency_key"], json.dumps(old), json.dumps(original))
+    assert await post(client, CLAIMS, old) == original
+    changed = {**old, "reason": "TAUTOLOGICAL_SPLIT"}
+    assert (await client.post(CLAIMS, json=changed)).status_code == 409
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.split_invalidations")
 
 
 async def test_duplicate_notices_reverse_once_and_reduce_next_dividend(subtree_api):

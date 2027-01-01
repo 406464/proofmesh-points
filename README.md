@@ -94,6 +94,12 @@ one plus the number of confirmed tautological splits. A deeply nested branch may
 less than one cent left, in which case settlement grants zero. These ceilings apply to every
 live policy, locked quote and fallback. An unsplit proof keeps the original quote.
 
+New requests to `/v1/claims` accept up to 1800 UTF-8 bytes in `idempotency_key`.
+For `SPLIT_INVALIDATED`, `task_id` and `node_id` each accept up to 512 UTF-8
+bytes. Oversized new requests return HTTP 422 before any ledger changes.
+Stored decisions still replay by their original key, and changing the payload
+for a stored key still returns HTTP 409.
+
 The authenticated Host posts a confirmed invalidation to `/v1/claims`.
 
 ```json
