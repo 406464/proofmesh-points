@@ -13,7 +13,7 @@ from ..events import emit
 from ..experiments import Pricing, load_config, price_batch, record_evaluations
 from ..pools import InsufficientFunds, debit_pool, read_pool, record_credit
 from ..quotes import lock_quote_user, outstanding_experiment_delta, proof_key
-from .budgets import path_for, remaining
+from .budgets import path_for, remaining, validate_subtree_id
 from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew
 from .receipts import proof_target, read_compute
 from .storage import balance, database_now, lock_name
@@ -63,6 +63,13 @@ async def adjudicate(
     else:
         target = proof_target(claim)
         if target is None:
+            # The quote key's character limit can reject a long ID before
+            # path_for checks its byte length. Do not store that rejection.
+            if "subtree_path" in claim.evidence and await subtree_enabled(conn):
+                for field in ("task_id", "node_id"):
+                    value = claim.evidence.get(field)
+                    if isinstance(value, str):
+                        validate_subtree_id(field, value)
             return response, pool_id, False
         canonical = target["target_key"]
         if claim.claim_type == "DECOMP_ACCEPTED" and target["same_template"]:

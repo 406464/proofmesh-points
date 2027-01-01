@@ -159,6 +159,49 @@ async def test_single_successor_no_split_reward_and_reduction_bps(subtree_api):
     assert (await post(client, "/v1/claims", own))["awarded_score"] == .15
 
 
+async def test_subtree_claim_utf8_limits_include_ancestors(subtree_api):
+    client, pool = subtree_api
+    ident = "题" * 170 + "ab"  # 512 UTF-8 bytes
+    oversized = ident + "x"
+    for field, body in (
+        ("task_id", receipt("t" * 513, branch("split", 2))),
+        ("node_id", receipt("t", branch("n" * 513, 0))),
+        ("task_id", receipt(oversized, branch("split", 2))),
+        ("node_id", receipt("t", branch(oversized, 2))),
+        ("node_id", receipt("t", branch(oversized, 2), branch("leaf", 0))),
+        ("node_id", receipt("t", branch("root", 2), branch("根" * 400, 2), branch("leaf", 0))),
+    ):
+        response = await client.post("/v1/claims", json=body)
+        assert response.status_code == 422 and field in response.text
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.claim_decisions")
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.subtree_budgets")
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+    valid = receipt(ident, branch("根" * 170 + "ab", 2), branch(ident, 0))
+    result = await post(client, "/v1/claims", valid)
+    assert result["granted"]
+    assert await post(client, "/v1/claims", valid) == result
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.subtree_budgets") == 2
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 1
+
+
+@pytest.mark.parametrize("old", [
+    receipt("t", branch("根" * 171, 2), branch("leaf", 0)),
+    receipt("t" * 513, branch("split", 2)),
+])
+async def test_historical_oversized_subtree_claim_replays_before_validation(subtree_api, old):
+    client, pool = subtree_api
+    original = {"idempotency_key": old["idempotency_key"], "granted": False,
+                "decision_code": "REJECTED_SUBTREE_CAP", "awarded_score": 0}
+    await pool.execute("""
+        INSERT INTO pm_points.claim_decisions (idempotency_key,request_payload,response)
+        VALUES ($1,$2::jsonb,$3::jsonb)
+    """, old["idempotency_key"], json.dumps(old), json.dumps(original))
+    assert await post(client, "/v1/claims", old) == original
+    assert (await client.post("/v1/claims", json={**old, "user_id": "other"})).status_code == 409
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.subtree_budgets")
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+
+
 async def test_bad_path_is_never_a_direct_proof(subtree_api):
     client, pool = subtree_api
     body = receipt("t", branch("leaf", 0))
@@ -252,6 +295,8 @@ async def test_default_preserves_legacy_leaves_and_shares(api):
     assert await pool.fetchval("SELECT sum(awarded_score) FROM pm_points.credit_ledger") == Decimal("14.4")
     new = receipt("mixed", branch("r", 2), branch("c", 0))
     assert (await client.post("/v1/claims", json=new)).status_code == 503
+    long_id = receipt("题" * 171, branch("r", 2))
+    assert (await client.post("/v1/claims", json=long_id)).status_code == 503
     invalidation = {
         "claim_type": "SPLIT_INVALIDATED", "idempotency_key": "undo",
         "task_id": "ordinary", "node_id": "root", "node_version": 1, "reason": "REPLAN",

@@ -96,7 +96,9 @@ live policy, locked quote and fallback. An unsplit proof keeps the original quot
 
 New requests to `/v1/claims` accept up to 1800 UTF-8 bytes in `idempotency_key`.
 For `SPLIT_INVALIDATED`, `task_id` and `node_id` each accept up to 512 UTF-8
-bytes. Oversized new requests return HTTP 422 before any ledger changes.
+bytes. When subtree settlement is enabled, the same bound applies to the
+task ID and every node ID in the proof or merge path, including ancestors.
+Oversized new budget keys return HTTP 422 before any ledger changes.
 Stored decisions still replay by their original key, and changing the payload
 for a stored key still returns HTTP 409.
 
