@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
+from fastapi import HTTPException
+
 from ..experiments import Pricing
 from ..strategies import DIFFICULTIES, adjust_subtree_price, descendant_cents
 from .models import CENT, ZERO, Claim
@@ -19,6 +21,12 @@ class Branch:
         return self.cap // 5 if self.children >= 2 else 0
 
 
+def validate_subtree_id(field: str, value: str) -> None:
+    # A budget key must also fit the eventual SPLIT_INVALIDATED receipt.
+    if len(value.encode("utf-8")) > 512:
+        raise HTTPException(422, f"{field} exceeds 512 UTF-8 bytes")
+
+
 def path_for(claim: Claim) -> list[Branch]:
     """Require the authoritative path even when a proof directly solves the root."""
     evidence = claim.evidence
@@ -32,16 +40,18 @@ def path_for(claim: Claim) -> list[Branch]:
     path = evidence.get("subtree_path")
     if not isinstance(path, list) or not 1 <= len(path) <= 512:
         raise ValueError("Missing or invalid path")
+    validate_subtree_id("task_id", evidence["task_id"])
     seen = set()
     result = []
     for item in path:
         if not isinstance(item, dict):
             raise ValueError("Invalid branch")
         node, difficulty, count = (item.get(key) for key in ("node_id", "difficulty", "child_count"))
-        if (not isinstance(node, str) or not node or node.strip() != node or len(node.encode()) > 1100
+        if (not isinstance(node, str) or not node or node.strip() != node
                 or node in seen or not isinstance(difficulty, str) or difficulty not in DIFFICULTIES
                 or type(count) is not int or not 0 <= count < 2**31):
             raise ValueError("Invalid branch")
+        validate_subtree_id("node_id", node)
         seen.add(node)
         cap = 100 * DIFFICULTIES[difficulty]
         if not result and frozen is not None:

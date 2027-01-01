@@ -10,7 +10,7 @@ from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..pools import refund_pool
 from ..quotes import lock_quote_user
 from .adjudication import adjudicate
-from .budgets import confirmed_penalty
+from .budgets import confirmed_penalty, validate_subtree_id
 from .models import ZERO, Claim, Reversal, SplitInvalidated
 from .storage import balance, lock_name
 
@@ -21,9 +21,8 @@ def _validate_index_keys(claim: Claim | Reversal | SplitInvalidated) -> None:
     if len(claim.idempotency_key.encode("utf-8")) > 1800:
         raise HTTPException(422, "idempotency_key exceeds 1800 UTF-8 bytes")
     if isinstance(claim, SplitInvalidated):
-        for field, value in (("task_id", claim.task_id), ("node_id", claim.node_id)):
-            if len(value.encode("utf-8")) > 512:
-                raise HTTPException(422, f"{field} exceeds 512 UTF-8 bytes")
+        validate_subtree_id("task_id", claim.task_id)
+        validate_subtree_id("node_id", claim.node_id)
 
 
 async def reverse_credit(conn, claim: Reversal):
