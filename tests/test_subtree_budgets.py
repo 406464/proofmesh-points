@@ -164,6 +164,8 @@ async def test_subtree_claim_utf8_limits_include_ancestors(subtree_api):
     ident = "题" * 170 + "ab"  # 512 UTF-8 bytes
     oversized = ident + "x"
     for field, body in (
+        ("task_id", receipt("t" * 513, branch("split", 2))),
+        ("node_id", receipt("t", branch("n" * 513, 0))),
         ("task_id", receipt(oversized, branch("split", 2))),
         ("node_id", receipt("t", branch(oversized, 2))),
         ("node_id", receipt("t", branch(oversized, 2), branch("leaf", 0))),
@@ -182,9 +184,12 @@ async def test_subtree_claim_utf8_limits_include_ancestors(subtree_api):
     assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 1
 
 
-async def test_historical_oversized_subtree_claim_replays_before_validation(subtree_api):
+@pytest.mark.parametrize("old", [
+    receipt("t", branch("根" * 171, 2), branch("leaf", 0)),
+    receipt("t" * 513, branch("split", 2)),
+])
+async def test_historical_oversized_subtree_claim_replays_before_validation(subtree_api, old):
     client, pool = subtree_api
-    old = receipt("t", branch("根" * 171, 2), branch("leaf", 0))
     original = {"idempotency_key": old["idempotency_key"], "granted": False,
                 "decision_code": "REJECTED_SUBTREE_CAP", "awarded_score": 0}
     await pool.execute("""
