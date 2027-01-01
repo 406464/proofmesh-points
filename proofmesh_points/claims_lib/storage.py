@@ -8,7 +8,7 @@ from .models import ZERO
 
 async def lock_name(conn, namespace: str, value: str) -> None:
     await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", value, {
-        "request": 4031, "target": 4032, "window": 4033,
+        "request": 4031, "target": 4032, "window": 4033, "subtree": 4034,
     }[namespace])
 
 

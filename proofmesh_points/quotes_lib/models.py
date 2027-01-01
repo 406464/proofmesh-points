@@ -31,7 +31,7 @@ TargetKey = Annotated[
 ]
 EntityId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 
-INCENTIVE_BANNER = "🔥 3h 锁价悬赏已激活：优先攻克带 HIGH_BOUNTY 标记的瓶颈节点可获多倍积分！"
+INCENTIVE_BANNER = "🔥 HIGH_BOUNTY 标记高悬赏节点。基础报价锁定 3 小时，启用子树预算时拆题实得分可能更低。"
 REWARD_BADGES = {
     "HIGH_BOUNTY": "🔥 高倍攻坚悬赏 (3h锁价)",
     "BOOSTED": "⚡ 动态悬赏 (3h锁价)",
@@ -41,7 +41,7 @@ PUBLIC_HIGHLIGHTS = [
     {"badge": "STALLED_BOUNTY", "title": "硬骨头动态涨价悬赏",
      "summary": "优先攻坚长期卡壳、阻塞下游的高悬赏节点。"},
     {"badge": "PRICE_LOCK_3H", "title": "3 小时锁价",
-     "summary": "查询或认领可锁定个人报价 3 小时，锁价期内验证通过且符合结算条件时按报价计分。"},
+     "summary": "查询或认领可锁定个人基础报价 3 小时。启用子树预算时，拆题后的实得分可能低于报价。"},
     {"badge": "DECOMP_SHARE", "title": "高质量拆题与关键路径奖励",
      "summary": "通过高质量拆题和排除反证推进下游工作，获取关键路径奖励。"},
     {"badge": "VERIFIER_UPTIME", "title": "健康验证机每 30 分钟双份奖励",
@@ -147,8 +147,9 @@ class QuoteResponse(BaseModel):
     quotes: list[PublicQuote]
 
 
-def public_quote(row: dict, *, cache_hit: bool) -> PublicQuote:
+def public_quote(row: dict, *, cache_hit: bool, capped: bool = False) -> PublicQuote:
     estimated_uptime = row["policy_id"] == "verifier_slice_v1"
+    split = row["target_key"].startswith(("decomp:", "decomp2:"))
     return PublicQuote(
         target_key=row["target_key"], quoted_score=float(row["quoted_score"]),
         reward_tier=row["reward_tier"],
@@ -156,5 +157,8 @@ def public_quote(row: dict, *, cache_hit: bool) -> PublicQuote:
                       else REWARD_BADGES[row["reward_tier"]]),
         quote_id=row["quote_id"], locked_at=row["locked_at"], expires_at=row["expires_at"],
         cache_hit=cache_hit,
-        score_hint="estimated_per_30m_window" if estimated_uptime else None,
+        score_hint=("estimated_per_30m_window" if estimated_uptime else
+                    None if not capped else
+                    "estimated_after_merge_subject_to_subtree_cap" if split else
+                    "base_quote_subject_to_subtree_cap"),
     )

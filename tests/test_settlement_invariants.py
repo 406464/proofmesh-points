@@ -114,19 +114,21 @@ def decomposition(key, **evidence):
 
 
 @pytest.mark.parametrize("quote_kind", ["unquoted", "fresh", "post", "preexisting"])
-async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind):
-    client, pool = api
+async def test_legacy_decomposition_pays_only_for_merged_subtree(subtree_api, quote_kind):
+    client, pool = subtree_api
     await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
     if quote_kind == "fresh":
         response = await client.get("/v1/quotes", params={"user_id": "alice", "target_keys": "decomp:t:n"})
-        assert response.raise_for_status().json()["quotes"][0]["quoted_score"] == 0
+        estimate = response.raise_for_status().json()["quotes"][0]
+        assert estimate["quoted_score"] == 1.2
+        assert estimate["score_hint"] == "estimated_after_merge_subject_to_subtree_cap"
     elif quote_kind == "post":
         # Extra target fields cannot turn an acceptance lock into a share.
         result = await post(client, "/v1/quotes", {
             "user_id": "alice",
             "targets": [{"target_key": "decomp:t:n", "verified_leaf": True, "source_leaf": "child"}],
         })
-        assert result["quotes"][0]["quoted_score"] == 0
+        assert result["quotes"][0]["quoted_score"] == 1.2
     elif quote_kind == "preexisting":
         await pool.execute("""
             INSERT INTO pm_points.score_quotes
@@ -141,7 +143,7 @@ async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind
     now = await pool.fetchval("SELECT clock_timestamp()")
     acceptance = decomposition("accept", settled_at=now.timestamp())
     denied = await post(client, "/v1/claims", acceptance)
-    assert denied["decision_code"] == "REJECTED_ZERO_AWARD"
+    assert denied["decision_code"] == "PENDING_SUBTREE_MERGE"
     assert not denied["granted"] and denied["awarded_score"] == 0
     assert not await pool.fetchval("SELECT 1 FROM pm_points.pool_ledger WHERE delta < 0")
     assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
@@ -150,8 +152,12 @@ async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind
     if quote_kind == "preexisting":
         await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
     child = decomposition("share", verified_leaf=True, source_leaf="child", solver_login="bob", ancestor_depth=0)
-    award = await post(client, "/v1/claims", child)
-    assert award["decision_code"] == "GRANTED_REALTIME"
+    assert (await post(client, "/v1/claims", child))["decision_code"] == "PENDING_SUBTREE_MERGE"
+    closed = decomposition("merged", merged=True, node_version=1, subtree_path=[
+        {"node_id": "n", "difficulty": "normal", "child_count": 2},
+    ])
+    award = await post(client, "/v1/claims", closed)
+    assert award["decision_code"] == ("GRANTED_REALTIME" if quote_kind == "unquoted" else "GRANTED_LOCKED_QUOTE")
     assert award["awarded_score"] == award["user_total_score_after"] == 1.20
     assert await pool.fetchval("""
         SELECT sum(delta) FROM pm_points.pool_ledger WHERE pool_id='solve_pool' AND delta < 0
@@ -159,8 +165,8 @@ async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind
 
 
 @pytest.mark.parametrize("locked", [False, True])
-async def test_boost_decomposition_pays_on_acceptance(api, locked):
-    client, pool = api
+async def test_boost_decomposition_waits_even_with_a_locked_quote(subtree_api, locked):
+    client, pool = subtree_api
     await post(client, "/admin/v1/policy", {"active_mode": "boost_dynamic_v1"})
     if locked:
         result = await post(client, "/v1/quotes", {
@@ -168,12 +174,17 @@ async def test_boost_decomposition_pays_on_acceptance(api, locked):
         })
         quoted = result["quotes"][0]
         await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
-    award = await post(client, "/v1/claims", decomposition("accept"))
+    pending = await post(client, "/v1/claims", decomposition("accept"))
+    assert pending["decision_code"] == "PENDING_SUBTREE_MERGE" and not pending["granted"]
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+    award = await post(client, "/v1/claims", decomposition("merged", merged=True, node_version=1, subtree_path=[
+        {"node_id": "n", "difficulty": "normal", "child_count": 2},
+    ]))
     assert award["granted"] and award["awarded_score"] > 0
     if locked:
         assert award["matched_quote_id"] == quoted["quote_id"]
-        assert award["awarded_score"] == quoted["quoted_score"]
-    assert await pool.fetchval("SELECT legacy_equiv_score FROM pm_points.credit_ledger") == 0
+        assert award["awarded_score"] == min(1.2, quoted["quoted_score"])
+    assert await pool.fetchval("SELECT legacy_equiv_score FROM pm_points.credit_ledger") == Decimal("1.20")
 
 
 async def test_concurrent_split_refund_replay_and_conflicts(api, capsys):
@@ -276,12 +287,14 @@ async def test_quota_auth_batch_pages_and_projection(api):
     assert set(batch) == {"snapshot_ts", "policy_epoch", "members", "next_after"}
     assert batch["policy_epoch"] == epoch and datetime.fromisoformat(batch["snapshot_ts"]).tzinfo == UTC
     assert batch["members"] == [
-        {"member_login": "carol", "extra_leases": 4}, {"member_login": "alice", "extra_leases": 1},
-        {"member_login": "unknown", "extra_leases": 0},
+        {"member_login": "carol", "extra_leases": 4, "low_quality_split_penalty": 0},
+        {"member_login": "alice", "extra_leases": 1, "low_quality_split_penalty": 0},
+        {"member_login": "unknown", "extra_leases": 0, "low_quality_split_penalty": 0},
     ]
     assert batch["next_after"] is None
     page = (await client.get(path, params={"limit": 2})).json()
-    assert page["members"] == [batch["members"][1], {"member_login": "bob", "extra_leases": 0}]
+    assert page["members"] == [batch["members"][1],
+                               {"member_login": "bob", "extra_leases": 0, "low_quality_split_penalty": 0}]
     assert page["next_after"] == "bob"
     tail = (await client.get(path, params={"limit": 2, "after": page["next_after"]})).json()
     assert tail["members"] == batch["members"][:1] and tail["next_after"] is None
@@ -350,3 +363,96 @@ async def test_broken_telemetry_sinks_preserve_shortfall_and_committed_award(api
     # The same writer recovers when the sinks do.
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert any(row["event"] == "points.claim.adjudicated" and row["granted"] for row in events)
+
+
+async def test_migrate_006_with_rejected_claims(dsn, tmp_path, monkeypatch):
+    # Rejected receipts are recorded for idempotency even when a supplied
+    # identifier is not a scalar. They must never block schema installation.
+    async with scratch_database(dsn) as scratch, await db.connect(scratch) as pool:
+        for script in sorted(db._schema_path().glob("*.sql"))[:6]:
+            (tmp_path / script.name).write_bytes(script.read_bytes())
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "_schema_path", lambda: tmp_path)
+            await db.migrate(pool)
+        legacy = decomposition("legacy", node_id=list(range(2500)))
+        await pool.execute("""
+            INSERT INTO pm_points.claim_decisions(idempotency_key,request_payload,response)
+            VALUES ('legacy',$1::jsonb,'{"granted":false}')
+        """, json.dumps(legacy))
+        await db.migrate(pool)
+        assert await pool.fetchval("SELECT max(version) FROM pm_points.schema_migrations") >= 7
+        assert await pool.fetchval("""
+            SELECT request_payload=$1::jsonb FROM pm_points.claim_decisions WHERE idempotency_key='legacy'
+        """, json.dumps(legacy))
+        async with service(scratch) as (_, client):
+            body = decomposition("invalid", task_id=list(range(2500)))
+            reply = await post(client, "/v1/claims", body)
+            assert reply["decision_code"] == "REJECTED_INVALID_RECEIPT"
+            assert await post(client, "/v1/claims", body) == reply
+            assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+
+
+@pytest.mark.parametrize("early_007", [True, False])
+@pytest.mark.parametrize("full_response", [True, False])
+async def test_migrate_007_index_preserves_claims(dsn, tmp_path, monkeypatch, early_007, full_response, capsys):
+    async with scratch_database(dsn) as scratch, await db.connect(scratch) as pool:
+        for script in sorted(db._schema_path().glob("*.sql"))[:7]:
+            (tmp_path / script.name).write_bytes(script.read_bytes())
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "_schema_path", lambda: tmp_path)
+            await db.migrate(pool)
+            # A service running at 007 has no 009 policy column. Seed its
+            # immutable decision and credit before upgrading the schema.
+            from proofmesh_points.claims import Claim
+            paid = {"granted": True, "ledger_event_id": "old", "awarded_score": 6}
+            if full_response:
+                paid.update(idempotency_key="host:saved", user_id="github:1",
+                            decision_code="GRANTED_REALTIME", matched_quote_id=None,
+                            user_total_score_after=6, encouragement="saved")
+            await pool.execute("""
+                INSERT INTO pm_points.claim_decisions (idempotency_key,request_payload,response)
+                VALUES ('host:saved',$1::jsonb,$2::jsonb)
+            """, Claim(**proof("saved")).model_dump_json(), json.dumps(paid))
+            await pool.execute("""
+                INSERT INTO pm_points.credit_ledger
+                    (ledger_id,idempotency_key,user_id,member_login,pool_id,claim_type,
+                     target_key,awarded_score,legacy_equiv_score,policy_id)
+                VALUES ('old','host:saved','github:1','alice','solve_pool','PROOF_SOLVED',
+                        'node:task-saved:saved',6,6,'legacy_v1')
+            """)
+        if early_007:
+            await pool.execute("""
+                DROP INDEX pm_points.decision_proof_identity;
+                CREATE INDEX decision_proof_identity ON pm_points.claim_decisions
+                    ((request_payload #>> '{evidence,task_id}'), (request_payload #>> '{evidence,node_id}'))
+                    WHERE request_payload->>'claim_type' IN ('PROOF_SOLVED','DECOMP_ACCEPTED')
+            """)
+        index = """
+            SELECT c.oid, am.amname FROM pg_class c JOIN pg_am am ON am.oid=c.relam
+            WHERE c.oid='pm_points.decision_proof_identity'::regclass
+        """
+        before = await pool.fetchrow(index)
+        await asyncio.gather(db.migrate(pool), db.migrate(pool))
+        after = await pool.fetchrow(index)
+        assert after["amname"] == "hash"
+        assert (after["oid"] != before["oid"]) == early_007
+        assert await pool.fetchval("SELECT count(*) FROM pm_points.schema_migrations WHERE version=8") == 1
+        async with service(scratch) as (_, client):
+            assert await post(client, "/v1/claims", proof("saved")) == paid
+            assert await post(client, "/v1/claims", proof("saved")) == paid
+            assert flush()
+            events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+            awards = [row for row in events if row["event"] == "points.claim.adjudicated"]
+            if full_response:
+                assert len(awards) == 2
+                assert awards[0]["event_id"] == awards[1]["event_id"]
+                assert awards[0]["ts"] == awards[1]["ts"]
+                assert all(row["decision_code"] == "GRANTED_REALTIME" and row["awarded_score"] == 6
+                           for row in awards)
+            else:
+                assert not awards
+            bad = decomposition("bad", node_id=list(range(2500)))
+            denied = await post(client, "/v1/claims", bad)
+            assert denied["decision_code"] == "REJECTED_INVALID_RECEIPT"
+            assert await post(client, "/v1/claims", bad) == denied
+        assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 1

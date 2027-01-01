@@ -157,8 +157,8 @@ async def test_disabled_compute_slice_retries_and_leaves_rounding_remainder(api)
     assert await pool.fetchval("SELECT sum(awarded_score) FROM pm_points.credit_ledger") == Decimal("0.99")
 
 
-async def test_historical_legacy_acceptance_cannot_spend_proof_or_descendant_award(api):
-    client, pool = api
+async def test_historical_legacy_acceptance_cannot_spend_proof_or_descendant_award(subtree_api):
+    client, pool = subtree_api
     # A delayed acceptance must use the archived lock, leaving today's proof lock intact.
     locked = await quote(client, "root")
     settled = await pool.fetchval("""
@@ -171,8 +171,8 @@ async def test_historical_legacy_acceptance_cannot_spend_proof_or_descendant_awa
     body = proof("root", verified_leaf=False, verifier_verdict="ACCEPTED", settled_at=settled.timestamp())
     body.update(claim_type="DECOMP_ACCEPTED", idempotency_key="accept")
     denied = await post(client, CLAIMS, body)
-    assert denied["decision_code"] == "REJECTED_ZERO_AWARD"
-    solved = proof("root")
+    assert denied["decision_code"] == "PENDING_SUBTREE_MERGE"
+    solved = proof("root", subtree_path=[{"node_id": "root", "difficulty": "normal", "child_count": 0}])
     assert (await client.post(CLAIMS, json={**solved, "claim_type": "PROOF_ACCEPTED"})).status_code == 422
     assert (await client.post(CLAIMS, json={**solved, "idempotency_key": "accept"})).status_code == 409
     assert not await pool.fetchval("SELECT 1 FROM pm_points.pool_ledger")
@@ -185,11 +185,12 @@ async def test_historical_legacy_acceptance_cannot_spend_proof_or_descendant_awa
     leaf["evidence"]["verified_leaf"] = True
     assert (await client.post(CLAIMS, json=leaf)).status_code == 409
     share = await post(client, CLAIMS, {**leaf, "idempotency_key": "verified"})
-    assert share["awarded_score"] == 1.20 and share["matched_quote_id"] is None
+    assert share["decision_code"] == "PENDING_SUBTREE_MERGE"
+    assert share["awarded_score"] == 0 and share["matched_quote_id"] is None
     assert await post(client, CLAIMS, body) == denied
     assert await post(client, CLAIMS, solved) == paid
     assert await pool.fetchval("SELECT consumed_at IS NULL FROM pm_points.score_quote_history")
-    assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 2
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 1
 
 
 async def test_policy_epoch_race_commits_only_winning_adjustment(api):

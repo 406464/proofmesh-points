@@ -5,11 +5,25 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from ..db import subtree_enabled
 from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..pools import refund_pool
+from ..quotes import lock_quote_user
 from .adjudication import adjudicate
-from .models import ZERO, Claim, Reversal
-from .storage import lock_name
+from .budgets import confirmed_penalty
+from .models import ZERO, Claim, Reversal, SplitInvalidated
+from .storage import balance, lock_name
+
+
+def _validate_index_keys(claim: Claim | Reversal | SplitInvalidated) -> None:
+    # Model lengths count characters. The request key and the composite
+    # (task_id, node_id, node_version) index are constrained by encoded size.
+    if len(claim.idempotency_key.encode("utf-8")) > 1800:
+        raise HTTPException(422, "idempotency_key exceeds 1800 UTF-8 bytes")
+    if isinstance(claim, SplitInvalidated):
+        for field, value in (("task_id", claim.task_id), ("node_id", claim.node_id)):
+            if len(value.encode("utf-8")) > 512:
+                raise HTTPException(422, f"{field} exceeds 512 UTF-8 bytes")
 
 
 async def reverse_credit(conn, claim: Reversal):
@@ -77,11 +91,94 @@ async def reverse_credit(conn, claim: Reversal):
     }, original["pool_id"], False
 
 
+async def invalidate_split(conn, claim: SplitInvalidated):
+    """Cancel one split version, including late and historical per-leaf awards."""
+    await lock_name(conn, "subtree", claim.task_id)
+    await lock_quote_user(conn, claim.user_id)
+    identity = claim.task_id, claim.node_id, claim.node_version
+    owner = await conn.fetchval("""
+        SELECT user_id FROM pm_points.split_invalidations
+        WHERE task_id=$1 AND node_id=$2 AND node_version=$3
+    """, *identity)
+    if owner is not None and owner != claim.user_id:
+        raise HTTPException(409, "Split owner mismatch")
+
+    reversed_ids = []
+    amount = ZERO
+    changed = owner is None
+    if owner is None:
+        # A concatenated label alone may be ambiguous. Match only the authenticated
+        # receipt for this exact version. Lock ALL originals before touching pools.
+        credits = await conn.fetch("""
+            SELECT c.ledger_id, c.user_id, c.awarded_score
+            FROM pm_points.claim_decisions d JOIN pm_points.credit_ledger c USING (idempotency_key)
+            WHERE d.request_payload->>'claim_type'='DECOMP_ACCEPTED'
+              AND c.claim_type='DECOMP_ACCEPTED'
+              AND d.request_payload #>> '{evidence,task_id}'=$1
+              AND d.request_payload #>> '{evidence,node_id}'=$2
+              AND d.request_payload #>> '{evidence,node_version}'=$3::integer::text
+            ORDER BY c.ledger_id FOR UPDATE OF c
+        """, *identity)
+        if any(c["user_id"] != claim.user_id for c in credits):
+            raise HTTPException(409, "Split owner mismatch")
+        await conn.execute("""
+            INSERT INTO pm_points.split_invalidations
+                (task_id,node_id,node_version,user_id,member_login,reason,idempotency_key,root_budget_difficulty)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        """, *identity, claim.user_id, claim.member_login, claim.reason, claim.idempotency_key,
+            claim.root_budget_difficulty)
+        if credits:
+            # Use a fresh snapshot after waiting for any manual reversal.
+            already = await conn.fetch("""
+                SELECT reverses_ledger_id FROM pm_points.credit_ledger
+                WHERE reverses_ledger_id=ANY($1::text[])
+            """, [c["ledger_id"] for c in credits])
+            skip = {row["reverses_ledger_id"] for row in already}
+            pending = [c for c in credits if c["ledger_id"] not in skip]
+            if len(pending) > 1:
+                # Multiple shares can have different funding mixes. Take both
+                # locks in settlement order before refunding even the first.
+                await conn.fetch("""
+                    SELECT pool_id FROM pm_points.pools
+                    WHERE pool_id IN ('experiment_pool','solve_pool') ORDER BY pool_id FOR UPDATE
+                """)
+            for credit in pending:
+                key = claim.idempotency_key if not reversed_ids else f"split-refund:{uuid4().hex}"
+                refund, _, _ = await reverse_credit(conn, Reversal(
+                    claim_type="REVERSAL", idempotency_key=key, original_ledger_id=credit["ledger_id"],
+                ))
+                reversed_ids.append(refund["ledger_event_id"])
+                amount -= credit["awarded_score"]
+
+    elif claim.reason == "TAUTOLOGICAL_SPLIT":
+        # A separate adjudication can confirm an earlier replan. Preserve
+        # its original receipt and spending, and never refund it again.
+        changed = await conn.fetchval("""
+            UPDATE pm_points.split_invalidations
+            SET reason='TAUTOLOGICAL_SPLIT', member_login=$5
+            WHERE task_id=$1 AND node_id=$2 AND node_version=$3
+              AND user_id=$4 AND reason='REPLAN'
+            RETURNING true
+        """, *identity, claim.user_id, claim.member_login) is True
+
+    penalty = await confirmed_penalty(conn, claim.user_id)
+    response = {
+        "idempotency_key": claim.idempotency_key, "user_id": claim.user_id,
+        "granted": changed, "awarded_score": float(amount),
+        "decision_code": ("REVERSED" if reversed_ids else
+                          "SPLIT_INVALIDATED" if changed else "SPLIT_ALREADY_INVALIDATED"),
+        "matched_quote_id": None, "ledger_event_id": reversed_ids[0] if reversed_ids else None,
+        "reversal_ledger_ids": reversed_ids, "low_quality_split_penalty": penalty,
+        "user_total_score_after": float(await balance(conn, claim.user_id)), "encouragement": "",
+    }
+    return response, "solve_pool" if reversed_ids else None, False
+
+
 async def settle(
-    conn, claim: Claim | Reversal, *,
+    conn, claim: Claim | Reversal | SplitInvalidated, *,
     max_retryable_future_skew_secs: float = DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS,
 ):
-    payload = claim.model_dump_json()
+    payload = claim.model_dump_json(exclude_none=isinstance(claim, SplitInvalidated))
     await lock_name(conn, "request", claim.idempotency_key)
     replay = await conn.fetchrow("""
         SELECT d.request_payload=$2::jsonb AS matches, d.response::text, d.created_at, c.pool_id
@@ -93,18 +190,31 @@ async def settle(
         if not replay["matches"]:
             raise HTTPException(409, "Idempotency key already used")
         response = json.loads(replay["response"])
-        # Rejections and older, minimal responses have no stable award to re-emit.
-        pool_id = replay["pool_id"] if response.get("ledger_event_id") else None
+        # Keep the original reply immutable. Only complete awards carry enough
+        # information to re-emit telemetry without guessing historical fields.
+        complete = response.get("ledger_event_id") and {
+            "granted", "decision_code", "awarded_score",
+        }.issubset(response)
+        pool_id = replay["pool_id"] if complete else None
         return response, pool_id, False, replay["created_at"]
 
-    if isinstance(claim, Reversal):
+    # Keep exact replays and conflict detection for historical multibyte
+    # keys, but reject oversized new requests before any business writes.
+    _validate_index_keys(claim)
+
+    if isinstance(claim, (Reversal, SplitInvalidated)):
         # Historical credits may lack an associated decision. Their keys are
         # still occupied, including when the caller reuses the original key.
         if await conn.fetchval(
             "SELECT 1 FROM pm_points.credit_ledger WHERE idempotency_key=$1", claim.idempotency_key,
         ):
             raise HTTPException(409, "Idempotency key already used")
-        response, pool_id, circuit_open = await reverse_credit(conn, claim)
+        if isinstance(claim, SplitInvalidated):
+            if not await subtree_enabled(conn):
+                raise HTTPException(503, "Subtree settlement disabled")
+            response, pool_id, circuit_open = await invalidate_split(conn, claim)
+        else:
+            response, pool_id, circuit_open = await reverse_credit(conn, claim)
     else:
         response, pool_id, circuit_open = await adjudicate(
             conn, claim, max_retryable_future_skew_secs,

@@ -53,18 +53,24 @@ async def post(client, path, body):
     return (await client.post(path, json=body)).raise_for_status().json()
 
 
+def proof_task(node):
+    # These fixtures exercise independent direct proofs, not a split tree.
+    return "task" if node == "root" else f"task-{node}"
+
+
 def proof(node, **evidence):
+    task = proof_task(node)
     return {
         "claim_type": "PROOF_SOLVED", "idempotency_key": f"host:{node}",
-        "member_login": "alice", "user_id": "github:1", "target_key": f"node:task:{node}",
-        "evidence": {"task_id": "task", "node_id": node, "verifier_verdict": "VERIFIED", **evidence},
+        "member_login": "alice", "user_id": "github:1", "target_key": f"node:{task}:{node}",
+        "evidence": {"task_id": task, "node_id": node, "verifier_verdict": "VERIFIED", **evidence},
     }
 
 
 async def quote(client, node, **signals):
     result = await post(client, "/v1/quotes", {
         "user_id": "github:1", "member_login": "alice",
-        "targets": [{"target_key": f"node:task:{node}", **signals}],
+        "targets": [{"target_key": f"node:{proof_task(node)}:{node}", **signals}],
     })
     return result["quotes"][0]
 
@@ -168,7 +174,8 @@ async def verify_snapshot(client):
     epoch = (await client.get("/v1/health")).raise_for_status().json()["policy_epoch"]
     check(snapshot["policy_epoch"] == epoch and datetime.fromisoformat(snapshot["snapshot_ts"]).tzinfo,
           "Snapshot metadata invalid")
-    check(snapshot["members"] == [{"member_login": name, "extra_leases": 0} for name in ("busy", "idle")],
+    check(snapshot["members"] == [{"member_login": name, "extra_leases": 0, "low_quality_split_penalty": 0}
+                                 for name in ("busy", "idle")],
           "Unexpected Host projection")
 
 

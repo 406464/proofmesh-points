@@ -16,7 +16,9 @@ from pydantic import (
 
 from ..quotes import TargetKey
 
-Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+Identifier = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512, pattern=r"^[^\x00]+$"),
+]
 RequestKey = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1800, pattern=r"^[^\x00]+$"),
 ]
@@ -37,6 +39,20 @@ class Reversal(BaseModel):
         if (self.original_idempotency_key is None) == (self.original_ledger_id is None):
             raise ValueError("Supply exactly one original reference")
         return self
+
+
+class SplitInvalidated(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_type: Literal["SPLIT_INVALIDATED"]
+    idempotency_key: RequestKey
+    task_id: Identifier
+    node_id: Identifier
+    node_version: int = Field(strict=True, ge=0, le=2**31 - 1)
+    user_id: Identifier
+    member_login: Identifier
+    reason: Literal["REPLAN", "TAUTOLOGICAL_SPLIT"]
+    root_budget_difficulty: Literal["chore", "normal", "hard"] | None = None
 
 
 class PoolShortfall(HTTPException):
@@ -71,10 +87,16 @@ class Claim(BaseModel):
     @classmethod
     def validate_ids(cls, evidence):
         # The replay check casts the request to jsonb before adjudication.
-        for name in ("task_id", "node_id", "source_leaf"):
-            value = evidence.get(name)
-            if isinstance(value, str) and "\x00" in value:
-                raise ValueError("Invalid identifier")
+        stack = [evidence]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str) and "\x00" in item:
+                raise ValueError("Invalid evidence text")
+            if isinstance(item, dict):
+                stack.extend(item.keys())
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
         return evidence
 
 

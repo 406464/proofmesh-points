@@ -10,6 +10,7 @@ from uuid import uuid4
 import asyncpg
 from fastapi import HTTPException
 
+from ..db import subtree_enabled
 from ..experiments import Pricing
 from .cache import QuoteCache
 from .models import LOCK_HOURS, QuoteRequest, QuoteResponse, public_quote
@@ -53,6 +54,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
         async with pool.acquire() as conn, conn.transaction():
             # Requests for one member can overlap across workers. Lease marking and
             # renewal share this lock so mixed batches cannot deadlock each other.
+            capped = await subtree_enabled(conn)
             await lock_quote_user(conn, query.user_id)
             stored_rows = await conn.fetch(READ_QUOTES, query.user_id, missing)
             renew = False
@@ -71,8 +73,9 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                     target = targets[key]
                     data = target.model_dump(exclude_none=True, exclude_defaults=True)
                     if target.target_type == "decomposition":
-                        # Descendant shares settle separately and never use this lock.
-                        data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED", verified_leaf=False)
+                        # This is an estimate, never authority to settle before a FULL merge.
+                        data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED",
+                                    verified_leaf=False, subtree_enabled=capped, estimate_only=capped)
                     target_data.append(data)
                 feature_args = {
                     "member_login": query.member_login,
@@ -148,7 +151,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                                        policy_id=price.policy, quoted_score=price.score,
                                        reward_tier=tiers[i], locked_at=locked, expires_at=expires,
                                        remaining_seconds=LOCK_HOURS * 3600)
-                            row["cached_public"] = public_quote(row, cache_hit=False)
+                            row["cached_public"] = public_quote(row, cache_hit=False, capped=capped)
                             issued[key] = row
                     finally:
                         await write
@@ -179,7 +182,9 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                 """, query.user_id, [rows[key]["quote_id"] for key in lease_keys])
         for key in missing:
             if "cached_public" not in rows[key]:
-                rows[key]["cached_public"] = public_quote(rows[key], cache_hit=layers[key] != "COMPUTE")
+                rows[key]["cached_public"] = public_quote(
+                    rows[key], cache_hit=layers[key] != "COMPUTE", capped=capped,
+                )
             cache.put(query.user_id, rows[key], read_started)
 
     metrics = Counter()

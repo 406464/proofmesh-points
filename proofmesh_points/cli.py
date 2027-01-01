@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-from .experiments import add_retention, metrics
+from .experiments import add_retention, metrics, simulated_claim_score
 from .strategies import POLICIES, evaluate_batch
 
 
@@ -36,9 +36,11 @@ def replay(events, policy, *, capacity, refill_per_hour):
             elapsed = (timestamp - previous.get(group, timestamp)).total_seconds() / 3600
             balance[group] = min(capacity * share, balance[group] + elapsed * refill_per_hour * share)
             previous[group] = timestamp
-            paid = float(event.get("awarded_score") or 0) if group == "compute" else float(
-                evaluate_batch(selected, [features], features.get("theta", 1.0))[0]
-            )
+            if group == "compute":
+                paid = float(event.get("awarded_score") or 0)
+            else:
+                price = evaluate_batch(selected, [features], features.get("theta", 1.0))[0]
+                paid = float(simulated_claim_score(features, price))
             if paid > balance[group]:
                 denied += 1
                 paid = 0.0
