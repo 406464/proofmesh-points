@@ -117,6 +117,36 @@ async def test_duplicate_notices_reverse_once_and_reduce_next_dividend(subtree_a
                                "low_quality_split_penalty": 1}]
 
 
+async def test_quota_batch_matches_current_login_and_counts_older_strikes(subtree_api):
+    client, pool = subtree_api
+    await pool.execute("""
+        INSERT INTO pm_points.member_balances (user_id,member_login,total_score,solve_score)
+        VALUES ('a','current',70,70), ('b','current',30,30);
+        INSERT INTO pm_points.split_invalidations
+            (task_id,node_id,node_version,user_id,member_login,reason,idempotency_key,created_at)
+        VALUES
+            ('a','r',1,'a','former','TAUTOLOGICAL_SPLIT','k1','2026-01-01'),
+            ('b','r',1,'b','current','TAUTOLOGICAL_SPLIT','k2','2026-01-01'),
+            ('c','r',1,'c','older','TAUTOLOGICAL_SPLIT','k3','2026-01-01'),
+            ('c','r',2,'c','latest','TAUTOLOGICAL_SPLIT','k4','2026-01-02'),
+            ('c','r',3,'c','other','REPLAN','k5','2026-01-03');
+    """)
+    path = "/v1/quota-snapshot"
+    page = (await client.get(path)).raise_for_status().json()["members"]
+    assert page == [
+        {"member_login": "current", "extra_leases": 1, "low_quality_split_penalty": 2},
+        {"member_login": "latest", "extra_leases": 0, "low_quality_split_penalty": 2},
+    ]
+    for names in (["latest", "current"], ["older", "former", "other"], ["current", "former", "current"]):
+        batch = (await client.get(path, params={"member_login": names})).raise_for_status().json()
+        expected = {m["member_login"]: m for m in page}
+        assert batch["members"] == [
+            expected.get(name, {"member_login": name, "extra_leases": 0, "low_quality_split_penalty": 0})
+            for name in dict.fromkeys(names)
+        ]
+        assert batch["next_after"] is None
+
+
 async def test_replan_only_refunds_then_confirmation_upgrades_once(subtree_api):
     client, pool = subtree_api
     await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})

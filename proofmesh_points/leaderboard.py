@@ -89,6 +89,37 @@ async def quota_snapshot(request: Request, user_id: str):
                 "extra_leases": 0, "updated_at": await conn.fetchval("SELECT clock_timestamp()")}
 
 
+# Look up candidate IDs by either login index before counting strikes. A
+# balance's current login wins; without a balance the latest confirmed notice
+# wins. Count all confirmed notices for that ID, including older logins.
+_BATCH_QUOTA = """
+    WITH candidates AS (
+        SELECT user_id FROM pm_points.member_balances WHERE member_login=ANY($1::text[])
+        UNION
+        SELECT user_id FROM pm_points.split_invalidations
+        WHERE member_login=ANY($1::text[]) AND reason='TAUTOLOGICAL_SPLIT'
+    ), identities AS (
+        SELECT coalesce(b.member_login,p.member_login) AS member_login,
+               coalesce(b.total_score,0) AS total_score, coalesce(p.strikes,0) AS strikes
+        FROM candidates c
+        LEFT JOIN pm_points.member_balances b USING(user_id)
+        LEFT JOIN LATERAL (
+            SELECT member_login, count(*) OVER () AS strikes
+            FROM pm_points.split_invalidations
+            WHERE user_id=c.user_id AND reason='TAUTOLOGICAL_SPLIT'
+            ORDER BY created_at DESC, idempotency_key LIMIT 1
+        ) p ON true
+    )
+    SELECT statement_timestamp() AS snapshot_ts, policy_epoch, batch.*
+    FROM pm_points.policy_settings LEFT JOIN (
+        SELECT member_login, sum(total_score) AS score, sum(strikes) AS penalty
+        FROM identities WHERE member_login=ANY($1::text[])
+        GROUP BY member_login
+    ) batch ON true
+    WHERE singleton ORDER BY member_login
+"""
+
+
 @internal_router.get("/v1/quota-snapshot")
 async def host_quota_snapshot(
     request: Request,
@@ -100,27 +131,30 @@ async def host_quota_snapshot(
     if member_login and after:
         raise HTTPException(422, "Choose either a login batch or a page cursor")
     async with request.app.state.pool.acquire() as conn:
-        rows = await conn.fetch("""
-            WITH penalties AS (
-                SELECT DISTINCT ON (user_id) user_id, member_login,
-                       count(*) OVER (PARTITION BY user_id) AS strikes
-                FROM pm_points.split_invalidations
-                WHERE reason='TAUTOLOGICAL_SPLIT'
-                ORDER BY user_id, created_at DESC, idempotency_key
-            ), identities AS (
-                SELECT coalesce(b.member_login,p.member_login) AS member_login,
-                       coalesce(b.total_score,0) AS total_score, coalesce(p.strikes,0) AS strikes
-                FROM pm_points.member_balances b FULL JOIN penalties p USING(user_id)
-            )
-            SELECT statement_timestamp() AS snapshot_ts, policy_epoch, page.*
-            FROM pm_points.policy_settings LEFT JOIN (
-                SELECT member_login, sum(total_score) AS score, sum(strikes) AS penalty
-                FROM identities
-                WHERE member_login > $1 AND ($2::text[] IS NULL OR member_login=ANY($2))
-                GROUP BY member_login ORDER BY member_login LIMIT $3
-            ) page ON true
-            WHERE singleton ORDER BY member_login
-        """, after or "", member_login, None if member_login else limit + 1)
+        if member_login:
+            rows = await conn.fetch(_BATCH_QUOTA, member_login)
+        else:
+            rows = await conn.fetch("""
+                WITH penalties AS (
+                    SELECT DISTINCT ON (user_id) user_id, member_login,
+                           count(*) OVER (PARTITION BY user_id) AS strikes
+                    FROM pm_points.split_invalidations
+                    WHERE reason='TAUTOLOGICAL_SPLIT'
+                    ORDER BY user_id, created_at DESC, idempotency_key
+                ), identities AS (
+                    SELECT coalesce(b.member_login,p.member_login) AS member_login,
+                           coalesce(b.total_score,0) AS total_score, coalesce(p.strikes,0) AS strikes
+                    FROM pm_points.member_balances b FULL JOIN penalties p USING(user_id)
+                )
+                SELECT statement_timestamp() AS snapshot_ts, policy_epoch, page.*
+                FROM pm_points.policy_settings LEFT JOIN (
+                    SELECT member_login, sum(total_score) AS score, sum(strikes) AS penalty
+                    FROM identities
+                    WHERE member_login > $1
+                    GROUP BY member_login ORDER BY member_login LIMIT $2
+                ) page ON true
+                WHERE singleton ORDER BY member_login
+            """, after or "", limit + 1)
     hints = {
         row["member_login"]: (extra_leases(row["score"]), int(row["penalty"]))
         for row in rows if row["member_login"]
